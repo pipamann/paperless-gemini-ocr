@@ -591,6 +591,15 @@ def test_script_names_are_bounded():
     assert script_names("") == ()
 
 
+def test_script_names_from_odd_lines():
+    assert script_names("- Hebrew") == ("hebrew",)
+    assert script_names("Paleo-Hebrew") == ("paleo-hebrew",)
+    assert script_names("(cursive Hebrew)") == ("cursive hebrew",)
+    # Ways of writing none, none of them handwriting.
+    for value in ("-", "--", "---", "—", "N / A", "none/n/a", "no/none", "— / none", "- (signature only)", "Ｎ／Ａ"):
+        assert script_names(value) == (), value
+
+
 def test_answer_with_handwriting_line():
     result = parse_response(answer("ROTATION: 0\nHANDWRITING: Hebrew, Latin\nשלום\nWorld"), handwriting=True)
     assert (result.rotation, result.handwriting, result.text) == (0, ("hebrew", "latin"), "שלום\nWorld")

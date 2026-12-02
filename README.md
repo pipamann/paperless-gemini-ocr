@@ -179,7 +179,9 @@ The second model gets the same page as the first (as a picture if the PDF
 page was refused), turned the way the first reading confirmed as upright,
 with the same prompt and the same checks for rotated pages. Its text
 replaces the first one if it holds text, not just notes, and the second
-model did not read the page turned where the first read it upright.
+model did not read the page turned while the first read it upright; that
+last rule does not hold for a first reading that is empty or only says the
+page could not be read.
 Otherwise, and if it fails or runs out of time, the first reading stays: a
 second reading can only make a page better.
 

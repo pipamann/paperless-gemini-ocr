@@ -391,6 +391,11 @@ _ILLEGIBLE = re.compile(_ILLEGIBLE_WORDS, re.IGNORECASE)
 ILLEGIBLE = "illegible"
 
 
+def _read_nothing(text: str) -> bool:
+    """Empty, or nothing but notes on what could not be read."""
+    return not has_text(text) and (not text.strip() or bool(_ILLEGIBLE.search(text)))
+
+
 def has_text(text: str) -> bool:
     """Whether a transcription holds more than notes like ``[unleserlich]``."""
     # A letter or digit; underscores are lines to write on.
@@ -425,8 +430,9 @@ def _second_reading(
 
     It sees the same payload as the first model, turned the way the first
     reading confirmed as upright. Its text is taken when it read text, not
-    just notes like ``[unleserlich]``, and did not read the page turned
-    where the first model read it upright. Otherwise, and whatever goes
+    just notes like ``[unleserlich]``, and did not read the page turned while
+    the first read it upright, unless the first reading is empty or only
+    says the page could not be read. Otherwise, and whatever goes
     wrong, the first reading stays: a second reading can only make a page
     better, and an empty one stays empty for the parser's check. The first
     model's requests and tokens stay on the result, the second model's go
@@ -454,7 +460,9 @@ def _second_reading(
     if not has_text(again.text):
         escalation.error = "no text"
         return first
-    if first.upright and not again.upright:
+    if first.upright and not again.upright and not _read_nothing(first.text):
+        # A first reading that holds anything is worth more than one that
+        # may have been read turned.
         escalation.error = "gave no rotation" if again.rotation is None else "read the page turned"
         return first
     escalation.used = True

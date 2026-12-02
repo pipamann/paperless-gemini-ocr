@@ -556,6 +556,29 @@ def test_second_reading_that_never_comes_upright_does_not_replace_an_upright_one
     assert (escalation.used, escalation.attempts, escalation.error) == (False, 4, "read the page turned")
 
 
+def test_a_first_reading_without_text_takes_the_second_however_it_was_turned(pdf_factory, workdir):
+    for first_text, handwriting in (("[page not reliably legible]", ()), ("", ("hebrew",))):
+        first = FakeClient({"default": flash(text=first_text, handwriting=handwriting)})
+        for answer, cfg in (
+            (hydrogen("שלום", rotation=None), HEBREW),
+            (hydrogen("שלום", rotation=90), replace(HEBREW, reread_rotated=False)),
+        ):
+            outcome = read_pages(one_scan(pdf_factory, workdir), cfg, workdir, first, Recorder(answer))
+            result = outcome.results[1]
+            assert (result.text, outcome.escalations[1].used) == ("שלום", True)
+            # The page stays the way the first reading had it.
+            assert result.rotation == 0
+
+
+def test_a_first_reading_of_notes_only_is_still_kept_from_a_turned_one(pdf_factory, workdir):
+    """[PAID] alone is no text to has_text, but it is not nothing either."""
+    first = FakeClient({"default": flash(text="[PAID]")})
+    second = Recorder(hydrogen("PALO", rotation=90))
+    outcome = read_pages(one_scan(pdf_factory, workdir), replace(HEBREW, reread_rotated=False), workdir, first, second)
+    assert outcome.results[1].text == "[PAID]"
+    assert (outcome.escalations[1].used, outcome.escalations[1].error) == (False, "read the page turned")
+
+
 def test_a_second_reading_without_rotation_does_not_replace_an_upright_one(pdf_factory, workdir):
     second = Recorder(hydrogen(rotation=None))
     outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)

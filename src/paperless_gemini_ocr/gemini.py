@@ -14,6 +14,7 @@ import logging
 import random
 import re
 import time
+import unicodedata
 import zlib
 from dataclasses import dataclass
 from datetime import datetime
@@ -84,7 +85,7 @@ _HANDWRITING_LINE = re.compile(
 # What separates the names in a HANDWRITING line.
 _NAME_BREAKS = re.compile(r"[,;/&+]|\band\b", re.IGNORECASE)
 # A name starting with one of these says there is no handwriting.
-_NO_HANDWRITING = frozenset({"none", "no", "nothing", "n/a", "na", "-"})
+_NO_HANDWRITING = frozenset({"none", "no", "nothing", "n/a", "na"})
 _MAX_SCRIPTS = 8
 _FENCE = re.compile(r"^```[\w-]*\n(.*)\n```$", re.DOTALL)
 _RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
@@ -237,19 +238,31 @@ def script_names(value: str) -> tuple[str, ...]:
     "Hebrew (cursive)" becomes "hebrew cursive". Only plain words are kept,
     so whatever else a model writes there stays out of the log.
     """
-    whole = _plain(value, "/")
-    if whole and whole.split()[0] in _NO_HANDWRITING:
+    # Fullwidth letters and the like as plain ones: `Ｎ／Ａ` is n/a.
+    value = unicodedata.normalize("NFKC", value)
+    # Only dashes outside parentheses mean none: `-`, `—`, `- (signature only)`.
+    outside = re.sub(r"\([^)]*\)", " ", value).strip()
+    if outside and not outside.strip("-–— "):
+        return ()
+    whole = _words(value, "/")
+    if whole and whole[0] in _NO_HANDWRITING:
         return ()
     names: list[str] = []
     for part in _NAME_BREAKS.split(value):
-        name = _plain(part)[:40]
+        name = " ".join(_words(part))[:40]
         if len(name) < 2 or name.split()[0] in _NO_HANDWRITING or name in names:
             continue
         names.append(name)
-    if not names and re.search(r"[^\W\d_]", value):
+    if not names and re.search(r"[^\W\d_a-zA-Z]", value):
         # Named in another alphabet (`עברית`): still a report of handwriting.
+        # Latin letters left over are only "none" written oddly (`N / A`).
         return ("other",)
     return tuple(names[:_MAX_SCRIPTS])
+
+
+def _words(text: str, keep: str = "") -> list[str]:
+    """Plain words without hyphens at their ends: "- Hebrew" is Hebrew, "--" nothing."""
+    return [word for word in (w.strip("-") for w in _plain(text, keep).split()) if word]
 
 
 def split_header(text: str) -> tuple[int | None, tuple[str, ...] | None, str]:
