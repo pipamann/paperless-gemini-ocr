@@ -7,12 +7,15 @@ import pytest
 
 from paperless_gemini_ocr.config import Config
 from paperless_gemini_ocr.gemini import PROTOCOL
+from paperless_gemini_ocr.gemini import PROTOCOL_WITH_HANDWRITING
 from paperless_gemini_ocr.gemini import GeminiClient
 from paperless_gemini_ocr.gemini import GeminiError
 from paperless_gemini_ocr.gemini import build_request
-from paperless_gemini_ocr.gemini import split_rotation
 from paperless_gemini_ocr.gemini import parse_response
 from paperless_gemini_ocr.gemini import remove_line_numbers
+from paperless_gemini_ocr.gemini import script_names
+from paperless_gemini_ocr.gemini import split_header
+from paperless_gemini_ocr.gemini import split_rotation
 
 CFG = Config(api_key="secret-key", base_url="https://gemini.test/v1beta", max_attempts=3)
 
@@ -517,3 +520,139 @@ def test_half_kept_numbering_leads_to_another_attempt():
     result = client.transcribe(b"data", "image/jpeg", "prompt")
     assert result.text == "Kopf\ngewöhnliche Zeile"
     assert result.attempts == 3
+
+
+# ---------------------------------------------------------------------------
+# HANDWRITING line, asked for when a second model is configured
+# ---------------------------------------------------------------------------
+
+SECOND = Config(
+    api_key="secret-key",
+    base_url="https://gemini.test/v1beta",
+    escalation_model="gemini-4-hydrogen",
+)
+
+
+def test_handwriting_is_only_asked_for_with_a_second_model():
+    assert text_of_body(build_request(CFG, b"x", "image/jpeg", "p")) == "p" + PROTOCOL
+    asked = text_of_body(build_request(SECOND, b"x", "image/jpeg", "p"))
+    assert asked == "p" + PROTOCOL_WITH_HANDWRITING
+    assert "HANDWRITING: S" in asked
+    numbered = text_of_body(build_request(SECOND, b"x", "image/jpeg", "p", numbered=True))
+    assert numbered.endswith("The ROTATION and HANDWRITING lines stay as they are, without a number.")
+
+
+def text_of_body(body: dict) -> str:
+    return body["contents"][0]["parts"][1]["text"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("ROTATION: 0\nHANDWRITING: Hebrew\nשלום", (0, ("hebrew",), "שלום")),
+        ("ROTATION: 90\nHANDWRITING: Latin, Hebrew\nText", (90, ("latin", "hebrew"), "Text")),
+        ("ROTATION: 0\nHANDWRITING: none\nText", (0, (), "Text")),
+        ("ROTATION: 0\n`HANDWRITING: None.`\nText", (0, (), "Text")),
+        ("ROTATION: 0\nHANDWRITING: none (signature only)\nText", (0, (), "Text")),
+        ("ROTATION: 0\nHANDWRITING: n/a\nText", (0, (), "Text")),
+        ("ROTATION: 0\nHANDWRITING: Hebrew (cursive) and Latin\nText", (0, ("hebrew cursive", "latin"), "Text")),
+        # Only plain words get through.
+        ("ROTATION: 0\nHANDWRITING: *Hebrew*!; עברית; 123\nText", (0, ("hebrew",), "Text")),
+        # A stutter before the keyword.
+        ("ROTATION: 0\nHANDWR handwriting: none\n- 2 -\nText", (0, (), "- 2 -\nText")),
+        # A word before it that is not the keyword's beginning is page text.
+        ("ROTATION: 0\nMy handwriting: Practice\nText", (0, None, "My handwriting: Practice\nText")),
+        # Handwriting named in another alphabet is still handwriting.
+        ("ROTATION: 0\nHANDWRITING: עברית\nText", (0, ("other",), "Text")),
+        ("ROTATION: 0\nHANDWRITING: —\nText", (0, (), "Text")),
+        # Not asked for, or the model left it out.
+        ("ROTATION: 0\nText", (0, None, "Text")),
+        # The two lines the other way round.
+        ("HANDWRITING: Hebrew\nROTATION: 180\nText", (180, ("hebrew",), "Text")),
+        # An empty page.
+        ("ROTATION: 0\nHANDWRITING: none", (0, (), "")),
+        # Fences around the transcription.
+        ("ROTATION: 0\nHANDWRITING: Latin\n```\nText\n```", (0, ("latin",), "Text")),
+        ("```\nROTATION: 0\nHANDWRITING: Latin\nText\n```", (0, ("latin",), "Text")),
+    ],
+)
+def test_split_header(raw, expected):
+    assert split_header(raw) == expected
+
+
+def test_script_names_are_bounded():
+    many = ", ".join(f"script{chr(97 + i)}" for i in range(20))
+    names = script_names(many)
+    assert len(names) == 8
+    assert script_names("x" * 100 + "y") == ("x" * 40,)
+    assert script_names("Hebrew, hebrew, HEBREW") == ("hebrew",)
+    assert script_names("עברית") == ("other",)
+    assert script_names("כתב יד עברי") == ("other",)
+    assert script_names("") == ()
+
+
+def test_answer_with_handwriting_line():
+    result = parse_response(answer("ROTATION: 0\nHANDWRITING: Hebrew, Latin\nשלום\nWorld"), handwriting=True)
+    assert (result.rotation, result.handwriting, result.text) == (0, ("hebrew", "latin"), "שלום\nWorld")
+
+
+def test_empty_page_with_handwriting_line_is_not_a_failure():
+    result = parse_response(answer("ROTATION: 0\nHANDWRITING: none"), handwriting=True)
+    assert (result.text, result.rotation, result.handwriting) == ("", 0, ())
+
+
+def test_handwriting_line_alone_is_no_answer():
+    with pytest.raises(GeminiError, match="rotation line"):
+        parse_response(answer("HANDWRITING: none"), handwriting=True)
+
+
+def test_numbered_answer_with_handwriting_line():
+    result = parse_response(
+        answer("ROTATION: 0\nHANDWRITING: Hebrew\n1| שורה אחת\n2| שורה שתיים"),
+        numbered=True,
+        handwriting=True,
+    )
+    assert (result.handwriting, result.text) == (("hebrew",), "שורה אחת\nשורה שתיים")
+    numbered_along = parse_response(
+        answer("1| ROTATION: 0\n2| HANDWRITING: none\n3| eins\n4| zwei"),
+        numbered=True,
+        handwriting=True,
+    )
+    assert (numbered_along.rotation, numbered_along.handwriting, numbered_along.text) == (0, (), "eins\nzwei")
+
+
+def test_handwriting_line_is_text_when_it_was_not_asked_for():
+    """Without a second model, a page that starts like that keeps its line."""
+    result = parse_response(answer("ROTATION: 0\nHandwriting: Practice\nLesson 1"))
+    assert (result.handwriting, result.text) == (None, "Handwriting: Practice\nLesson 1")
+    numbered = parse_response(answer("ROTATION: 0\n1| Handwriting: Practice\n2| Lesson 1"), numbered=True)
+    assert numbered.text == "Handwriting: Practice\nLesson 1"
+    with pytest.raises(GeminiError, match="numbered lines"):
+        parse_response(answer("ROTATION: 0\nHandwriting: Practice\n1| Lesson 1"), numbered=True)
+
+
+def test_client_asks_for_and_reads_the_handwriting_line(monkeypatch):
+    """The client parses the HANDWRITING line exactly when its request asked for it."""
+    raw = json.dumps(answer("ROTATION: 0\nHANDWRITING: Hebrew\nשלום"))
+    for cfg, expected in ((SECOND, (("hebrew",), "שלום")), (CFG, (None, "HANDWRITING: Hebrew\nשלום"))):
+        client = GeminiClient(cfg)
+        monkeypatch.setattr(client, "_post", lambda url, headers, body, timeout: (200, raw, None))
+        result = client.transcribe(b"x", "image/jpeg", "p")
+        assert (result.handwriting, result.text) == expected
+        client.close()
+
+
+def test_second_model_gets_its_own_url_and_thinking():
+    cfg = Config(
+        api_key="secret-key",
+        base_url="https://gemini.test/v1beta",
+        escalation_model="gemini-4-hydrogen",
+        thinking="0",
+        escalation_thinking="low",
+    )
+    client, requests, _ = client_for([(200, answer("ROTATION: 0\nHANDWRITING: none\nok"))], cfg.second_reader())
+    assert client.transcribe(b"data", "image/jpeg", "prompt").text == "ok"
+    assert str(requests[0].url) == "https://gemini.test/v1beta/models/gemini-4-hydrogen:generateContent"
+    assert json.loads(requests[0].content)["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+    # Without its own setting it thinks like the first model.
+    assert Config(thinking="medium", escalation_model="m").second_reader().thinking == "medium"

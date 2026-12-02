@@ -11,6 +11,7 @@ import logging
 import os
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from pathlib import Path
 
 logger = logging.getLogger("paperless.parsing.gemini_ocr")
@@ -55,6 +56,15 @@ def _get_float(name: str, default: float, minimum: float = 0.0) -> float:
 def _get_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
     value = (_get(name) or default).lower()
     return value if value in choices else default
+
+
+def _get_names(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """A comma-separated list, lowercase and without blanks."""
+    value = _get(name)
+    if value is None:
+        return default
+    names = tuple(dict.fromkeys(" ".join(part.split()).lower() for part in value.split(",")))
+    return tuple(n for n in names if n) or default
 
 
 def _read_api_key() -> str | None:
@@ -132,6 +142,18 @@ class Config:
     # which way a sideways page was turned.
     reread_rotated: bool = True
 
+    # A second, stronger model that reads a page again (empty: never). The
+    # first model then also reports the scripts of the handwriting on every
+    # page, and pages with handwriting in one of ``escalation_scripts`` are
+    # read again; "any" takes every handwritten page.
+    escalation_model: str = ""
+    escalation_scripts: tuple[str, ...] = ("any",)
+    # Pages the first model could not read at all go to the second one
+    # before local OCR takes over.
+    escalate_failed: bool = True
+    # Thinking setting for the second model; empty: the same as ``thinking``.
+    escalation_thinking: str = ""
+
     # Tag (and note) for documents where the model failed and local OCR text
     # was used instead. Empty string disables the tag.
     failure_tag: str = "ocr-review"
@@ -192,7 +214,19 @@ class Config:
                 ("upside-down", "all", "off"),
             ),
             reread_rotated=_get_bool("REREAD_ROTATED", defaults.reread_rotated),
+            escalation_model=_get("ESCALATION_MODEL", defaults.escalation_model) or "",
+            escalation_scripts=_get_names("ESCALATION_SCRIPTS", defaults.escalation_scripts),
+            escalate_failed=_get_bool("ESCALATE_FAILED", defaults.escalate_failed),
+            escalation_thinking=(_get("ESCALATION_THINKING", defaults.escalation_thinking) or "").lower(),
             failure_tag=os.environ.get(PREFIX + "FAILURE_TAG", defaults.failure_tag).strip(),
             failure_note=_get_bool("FAILURE_NOTE", defaults.failure_note),
             prompt_file=_get("PROMPT_FILE"),
+        )
+
+    def second_reader(self) -> Config:
+        """The settings for the second model: its name and thinking, all else the same."""
+        return replace(
+            self,
+            model=self.escalation_model,
+            thinking=self.escalation_thinking or self.thinking,
         )

@@ -41,6 +41,22 @@ PROTOCOL = (
     "page contains no text at all, output only the ROTATION line."
 )
 
+# Used instead of PROTOCOL when a second model is configured: the answer then
+# also says whether, and in which scripts, the page is handwritten, which
+# decides whether the second model reads it again.
+PROTOCOL_WITH_HANDWRITING = (
+    "\n\nOutput format: the very first line of your answer must be exactly "
+    "`ROTATION: N`, where N is 0, 90, 180 or 270: the number of degrees the "
+    "page as shown must be turned clockwise so that its text is upright "
+    "(0 if it already is). The second line must be exactly `HANDWRITING: S`, "
+    "where S names in English the writing systems (scripts) of the handwritten "
+    "text on the page, separated by commas, for example `Hebrew` or `Latin, Hebrew`, "
+    "and is `none` if nothing on the page is handwritten. Only handwriting "
+    "counts, not printed or typed text, and a signature or initials alone "
+    "count as none. The transcription starts on the third line. If the page "
+    "contains no text at all, output only these two lines."
+)
+
 # Added to the request after the API has cut an answer off as RECITATION. It
 # does that when the output repeats text it knows word for word (insurance
 # terms, court forms, statutes), and it does so every time for the same page.
@@ -50,9 +66,26 @@ NUMBERED_LINES = (
     "number and a vertical bar, like `1| first line`, `2| second line`. The "
     "ROTATION line stays as it is, without a number."
 )
+NUMBERED_LINES_WITH_HANDWRITING = (
+    "\n\nFor this page, start every line of the transcription with its running "
+    "number and a vertical bar, like `1| first line`, `2| second line`. The "
+    "ROTATION and HANDWRITING lines stay as they are, without a number."
+)
 _LINE_NUMBER = re.compile(r"^\s*(\d{1,5})\s?\|\s?")
 
 _ROTATION_LINE = re.compile(r"^\s*`?\s*ROTATION:\s*(\d{1,3})\s*°?\s*`?\s*$", re.IGNORECASE)
+# A stutter before the keyword has been seen: "HANDWR handwriting: none".
+# Only the keyword's own beginning counts, not any word before it.
+_STUTTER = "|".join("HANDWRITING"[:n] for n in range(len("HANDWRITING"), 0, -1))
+_HANDWRITING_LINE = re.compile(
+    rf"^\s*`?\s*(?:(?:{_STUTTER})\s+)?HANDWRITING:\s*(.{{0,200}}?)\s*`?\s*$",
+    re.IGNORECASE,
+)
+# What separates the names in a HANDWRITING line.
+_NAME_BREAKS = re.compile(r"[,;/&+]|\band\b", re.IGNORECASE)
+# A name starting with one of these says there is no handwriting.
+_NO_HANDWRITING = frozenset({"none", "no", "nothing", "n/a", "na", "-"})
+_MAX_SCRIPTS = 8
 _FENCE = re.compile(r"^```[\w-]*\n(.*)\n```$", re.DOTALL)
 _RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
 _THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
@@ -94,6 +127,8 @@ class GeminiError(Exception):
         self.recitation = recitation
         # The API refused the request itself (promptFeedback.blockReason).
         self.blocked = blocked
+        # An answer that came back but was not taken: it was billed all the same.
+        self.spent: PageResult | None = None
 
 
 @dataclass
@@ -107,6 +142,33 @@ class PageResult:
     input_tokens: int = 0
     output_tokens: int = 0
     thinking_tokens: int = 0
+    # Scripts of the handwriting on the page, lowercase, as the model named
+    # them; () for none, None when the answer did not say (or was not asked).
+    handwriting: tuple[str, ...] | None = None
+
+    @property
+    def upright(self) -> bool:
+        """The text was read with the page the right way up."""
+        return self.rotation == 0 or self.rotation_confirmed
+
+
+@dataclass
+class Escalation:
+    """What the second model did with a page, for the log."""
+
+    model: str
+    # Why it was asked: "handwriting: hebrew", "illegible", "failed".
+    reason: str
+    # The page's text is the one the second model read.
+    used: bool = False
+    attempts: int = 0
+    seconds: float = 0.0
+    input_tokens: int = 0
+    # Output and thinking together, as both are billed alike.
+    output_tokens: int = 0
+    error: str | None = None
+    # For a rescue: why the page had no text before.
+    first_failure: str | None = None
 
 
 def build_request(
@@ -124,6 +186,10 @@ def build_request(
         generation["thinkingConfig"] = {"thinkingBudget": int(cfg.thinking)}
     if cfg.media_resolution != "default":
         generation["mediaResolution"] = f"MEDIA_RESOLUTION_{cfg.media_resolution.upper()}"
+    if cfg.escalation_model:
+        protocol = PROTOCOL_WITH_HANDWRITING + (NUMBERED_LINES_WITH_HANDWRITING if numbered else "")
+    else:
+        protocol = PROTOCOL + (NUMBERED_LINES if numbered else "")
     return {
         "contents": [
             {
@@ -135,7 +201,7 @@ def build_request(
                             "data": base64.b64encode(data).decode("ascii"),
                         },
                     },
-                    {"text": prompt + PROTOCOL + (NUMBERED_LINES if numbered else "")},
+                    {"text": prompt + protocol},
                 ],
             },
         ],
@@ -143,39 +209,83 @@ def build_request(
     }
 
 
+def _unfence(text: str) -> str:
+    fenced = _FENCE.match(text)
+    return fenced.group(1).strip() if fenced else text
+
+
 def split_rotation(text: str) -> tuple[int | None, str]:
     """Separate the leading ``ROTATION: N`` line from the transcription."""
-    stripped = text.strip()
-    fenced = _FENCE.match(stripped)
-    if fenced:
-        stripped = fenced.group(1).strip()
+    stripped = _unfence(text.strip())
     first, _, rest = stripped.partition("\n")
     match = _ROTATION_LINE.match(first)
     if not match:
         return None, stripped
     degrees = int(match.group(1))
-    rest = rest.strip()
-    fenced = _FENCE.match(rest)
-    if fenced:
-        rest = fenced.group(1).strip()
+    rest = _unfence(rest.strip())
     return (degrees if degrees in (0, 90, 180, 270) else None), rest
 
 
-def remove_line_numbers(raw: str) -> str:
+def _plain(text: str, keep: str = "") -> str:
+    """Lowercase words of ASCII letters (and ``keep``); everything else is a blank."""
+    return " ".join(re.sub(rf"[^a-z\s{keep}-]", " ", text.lower()).split())
+
+
+def script_names(value: str) -> tuple[str, ...]:
+    """The scripts named in a HANDWRITING line: lowercase, letters only, () for none.
+
+    "Hebrew (cursive)" becomes "hebrew cursive". Only plain words are kept,
+    so whatever else a model writes there stays out of the log.
+    """
+    whole = _plain(value, "/")
+    if whole and whole.split()[0] in _NO_HANDWRITING:
+        return ()
+    names: list[str] = []
+    for part in _NAME_BREAKS.split(value):
+        name = _plain(part)[:40]
+        if len(name) < 2 or name.split()[0] in _NO_HANDWRITING or name in names:
+            continue
+        names.append(name)
+    if not names and re.search(r"[^\W\d_]", value):
+        # Named in another alphabet (`עברית`): still a report of handwriting.
+        return ("other",)
+    return tuple(names[:_MAX_SCRIPTS])
+
+
+def split_header(text: str) -> tuple[int | None, tuple[str, ...] | None, str]:
+    """Separate the ROTATION and HANDWRITING lines from the transcription.
+
+    The HANDWRITING line is only there when it was asked for; a model that
+    puts it before the ROTATION line is understood all the same.
+    """
+    rotation, rest = split_rotation(text)
+    first, _, after = rest.partition("\n")
+    match = _HANDWRITING_LINE.match(first)
+    if not match:
+        return rotation, None, rest
+    rest = _unfence(after.strip())
+    if rotation is None:
+        rotation, rest = split_rotation(rest)
+    return rotation, script_names(match.group(1)), rest
+
+
+def remove_line_numbers(raw: str, handwriting: bool = False) -> str:
     """Undo the numbering asked for with ``NUMBERED_LINES``, on the raw answer.
 
     Numbers are only taken off when they are plainly the ones asked for:
     every line carries one and they run 1, 2, 3 without a gap (the ROTATION
-    line may be numbered along or not). An answer without a line numbered 1
-    ignored the request and is left as it is, so table rows like
-    ``12| 100 EUR`` keep their start. Anything in between, numbering begun
-    and not kept, cannot be told apart from content and counts as a failed
-    answer.
+    and, when asked for, HANDWRITING lines may be numbered along or not).
+    An answer without a line numbered 1 ignored the request and is left as
+    it is, so table rows like ``12| 100 EUR`` keep their start. Anything in
+    between, numbering begun and not kept, cannot be told apart from content
+    and counts as a failed answer.
     """
     lines = raw.split("\n")
     filled = [i for i, line in enumerate(lines) if line.strip() and not line.strip().startswith("```")]
-    if filled and _ROTATION_LINE.match(lines[filled[0]]):
-        filled = filled[1:]
+    for _ in range(2 if handwriting else 1):
+        first = lines[filled[0]] if filled else ""
+        if _ROTATION_LINE.match(first) or (handwriting and _HANDWRITING_LINE.match(first)):
+            filled = filled[1:]
     found = [_LINE_NUMBER.match(lines[i]) for i in filled]
     numbers = [int(m.group(1)) if m else None for m in found]
     if 1 not in numbers:
@@ -187,16 +297,20 @@ def remove_line_numbers(raw: str) -> str:
     return "\n".join(lines)
 
 
-def parse_response(payload: object, *, numbered: bool = False) -> PageResult:
-    """Text and rotation of an answer; ``numbered`` when numbered lines were asked for."""
+def parse_response(payload: object, *, numbered: bool = False, handwriting: bool = False) -> PageResult:
+    """Text and rotation of an answer.
+
+    ``numbered`` when numbered lines were asked for, ``handwriting`` when the
+    HANDWRITING line was: only then is a line like that taken off the text.
+    """
     try:
-        return _parse_response(payload, numbered)
+        return _parse_response(payload, numbered, handwriting)
     except (AttributeError, TypeError, KeyError, IndexError, ValueError) as e:
         # Valid JSON of another shape, e.g. from a gateway in front of the API.
         raise GeminiError("answer has an unexpected structure", retryable=True) from e
 
 
-def _parse_response(payload: dict, numbered: bool = False) -> PageResult:
+def _parse_response(payload: dict, numbered: bool = False, handwriting: bool = False) -> PageResult:
     feedback = payload.get("promptFeedback") or {}
     if feedback.get("blockReason"):
         raise GeminiError(
@@ -223,8 +337,11 @@ def _parse_response(payload: dict, numbered: bool = False) -> PageResult:
         raise GeminiError("empty answer", retryable=True)
     raw = raw.replace("\x00", "")
     if numbered:
-        raw = remove_line_numbers(raw)
-    rotation, text = split_rotation(raw)
+        raw = remove_line_numbers(raw, handwriting)
+    if handwriting:
+        rotation, scripts, text = split_header(raw)
+    else:
+        (rotation, text), scripts = split_rotation(raw), None
     if not text and rotation is None:
         # An empty page is only believed when the answer follows the protocol.
         raise GeminiError("answer without text and without a valid rotation line", retryable=True)
@@ -235,6 +352,7 @@ def _parse_response(payload: dict, numbered: bool = False) -> PageResult:
         input_tokens=int(usage.get("promptTokenCount") or 0),
         output_tokens=int(usage.get("candidatesTokenCount") or 0),
         thinking_tokens=int(usage.get("thoughtsTokenCount") or 0),
+        handwriting=scripts,
     )
 
 
@@ -395,7 +513,11 @@ class GeminiClient:
                 status_code, raw, retry_header = self._post(url, headers, body, timeout)
                 if status_code != 200:
                     raise _http_error(status_code, raw, retry_header)
-                result = parse_response(json.loads(raw), numbered=numbered)
+                result = parse_response(
+                    json.loads(raw),
+                    numbered=numbered,
+                    handwriting=bool(cfg.escalation_model),
+                )
                 result.attempts = attempt
                 result.seconds = self._clock() - started
                 return result

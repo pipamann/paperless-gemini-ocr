@@ -42,6 +42,7 @@ from .pages import reads_like_text
 from .pipeline import DocumentResult
 from .pipeline import assemble
 from .pipeline import read_pages
+from .pipeline import rescue_pages
 
 if TYPE_CHECKING:
     from .pages import Page
@@ -147,7 +148,11 @@ class GeminiOcrParser(RasterisedDocumentParser):
 
         if not outcome.failures or in_consume:
             # Not worth the look when a reprocess is refused anyway.
-            self._check_empty_pages(pages, outcome, workdir, first_pass_had_ocr=archive_from_ocr)
+            found = self._check_empty_pages(pages, outcome, workdir, first_pass_had_ocr=archive_from_ocr)
+            # A second model, if there is one, gets a look before local OCR,
+            # within the same time limit as the model run.
+            deadline = outcome.deadline or started + cfg.document_timeout
+            rescue_pages(pages, found, outcome, cfg, workdir, deadline)
         local_texts: dict[int, str] = {}
         if outcome.failures:
             if not in_consume:
@@ -178,17 +183,27 @@ class GeminiOcrParser(RasterisedDocumentParser):
                 (180,) if cfg.rotate == "upside-down" else (90, 180, 270),
             )
 
+        second = ""
+        if cfg.escalation_model:
+            second = (
+                f", {cfg.escalation_model}: {outcome.read_again} read again, "
+                f"{outcome.rescue_tries} after a failure in {outcome.second_seconds:.1f} s "
+                f"({outcome.escalated_used} taken, "
+                f"{outcome.escalated_attempts} request(s), {outcome.escalated_input_tokens} input / "
+                f"{outcome.escalated_output_tokens} output tokens)"
+            )
         self.log.info(
             "Gemini OCR: %d page(s), %d read by %s in %.1f s (%d request(s), "
-            "%d input / %d output tokens), %d with embedded text, %d failed; "
+            "%d input / %d output tokens)%s, %d with embedded text, %d failed; "
             "import parsing took %.1f s",
             len(pages),
-            len(outcome.results),
+            len(outcome.results) - outcome.rescued,
             cfg.model,
             outcome.seconds,
             outcome.attempts,
             outcome.input_tokens,
             outcome.output_tokens,
+            second,
             sum(1 for p in pages if p.kind == "embedded"),
             len(outcome.failures),
             time.monotonic() - started,
@@ -261,7 +276,7 @@ class GeminiOcrParser(RasterisedDocumentParser):
         workdir: Path,
         *,
         first_pass_had_ocr: bool,
-    ) -> None:
+    ) -> list[int]:
         """Have Tesseract take a quick look at the pages the model calls empty.
 
         An empty answer for a page full of text would otherwise be imported
@@ -270,13 +285,14 @@ class GeminiOcrParser(RasterisedDocumentParser):
         finds some, or the look was not possible, the page is moved to the
         failed ones: it gets local text like any other failed page and the
         document is flagged. With local OCR switched off the model's word is
-        all there is.
+        all there is. Returns the pages moved.
         """
         from paperless.models import ModeChoices
 
         empty = sorted(n for n, r in outcome.results.items() if not r.text.strip())
         if not empty or self.settings.mode == ModeChoices.OFF:
-            return
+            return []
+        moved: list[int] = []
         by_number = {p.number: p for p in pages}
         languages = getattr(self.settings, "language", None)
         at_hand = self._first_pass_texts(pages, empty) if first_pass_had_ocr else {}
@@ -284,8 +300,8 @@ class GeminiOcrParser(RasterisedDocumentParser):
             if reads_like_text(by_number[number].embedded_text) or reads_like_text(
                 at_hand.get(number),
             ):
-                outcome.failures[number] = "the model found no text on a page that has some"
-                del outcome.results[number]
+                outcome.drop(number, "the model found no text on a page that has some")
+                moved.append(number)
                 continue
             seen = probe_text(by_number[number], workdir, languages)
             if seen is None:
@@ -295,8 +311,9 @@ class GeminiOcrParser(RasterisedDocumentParser):
                 reason = "the model found no text on the page, local OCR did"
             else:
                 continue
-            del outcome.results[number]
-            outcome.failures[number] = reason
+            outcome.drop(number, reason)
+            moved.append(number)
+        return moved
 
     def _local_texts(
         self,

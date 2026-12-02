@@ -33,3 +33,30 @@ def test_key_file_with_broken_encoding_or_no_content(tmp_path, monkeypatch, capl
 
 def test_key_is_not_part_of_the_printed_config():
     assert "secret-key" not in repr(Config(api_key="secret-key"))
+
+
+def test_second_model_is_off_by_default():
+    cfg = Config.from_env()
+    assert cfg.escalation_model == ""
+    assert cfg.escalation_scripts == ("any",)
+    assert cfg.escalate_failed is True
+
+
+def test_second_model_settings(monkeypatch):
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_MODEL", " gemini-4-hydrogen ")
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_SCRIPTS", "Hebrew, ,  Old   Hebrew,hebrew")
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATE_FAILED", "no")
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_THINKING", "Medium")
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_THINKING", "0")
+    cfg = Config.from_env()
+    assert cfg.escalation_model == "gemini-4-hydrogen"
+    assert cfg.escalation_scripts == ("hebrew", "old hebrew")
+    assert cfg.escalate_failed is False
+    second = cfg.second_reader()
+    assert (second.model, second.thinking) == ("gemini-4-hydrogen", "medium")
+    assert (cfg.model, cfg.thinking) == ("gemini-3.8-flash", "0")
+
+
+def test_empty_script_list_means_any(monkeypatch):
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_SCRIPTS", " , ")
+    assert Config.from_env().escalation_scripts == ("any",)

@@ -42,6 +42,9 @@ Status: early. Written for and tested with Paperless-ngx 3.4.2.
 - A rate limit that says how long to wait (HTTP 429 with a retry delay) is
   waited out, up to two minutes and never past the document's time limit,
   instead of using up the attempts within seconds.
+- Optionally, a second, stronger model reads the pages that need it:
+  handwriting in the scripts you name, and pages the first model could not
+  read at all. See [A second model for hard pages](#a-second-model-for-hard-pages).
 
 Archive PDF, thumbnail, page count and metadata come from the built-in
 Tesseract parser, which this plugin extends.
@@ -92,7 +95,7 @@ marks for remote OCR are sent; everything else is processed locally.
 4. Recreate the container and look for this line in the log:
 
    ```
-   Loaded third-party parser 'Gemini OCR' v0.1.0 by pipamann (entrypoint: 'gemini_ocr').
+   Loaded third-party parser 'Gemini OCR' v0.2.0 by pipamann (entrypoint: 'gemini_ocr').
    ```
 
    If the line is missing, the plugin is not installed and every document is
@@ -123,6 +126,10 @@ All variables are optional except the API key.
 | `PAPERLESS_GEMINI_OCR_LOCAL_OCR` | `fallback` | `fallback`: Tesseract only runs for pages the model failed on. `always`: Tesseract runs for every scan and the archive PDF keeps a text layer. |
 | `PAPERLESS_GEMINI_OCR_ROTATE` | `upside-down` | `upside-down`: turn pages upright in the archive PDF that the model reports as rotated by 180°, and pages with any other rotation that the second reading confirmed. `all`: every reported rotation, confirmed or not (the model sometimes confuses 90° and 270°). `off`: never. |
 | `PAPERLESS_GEMINI_OCR_REREAD_ROTATED` | `true` | Read a page reported as rotated again, turned upright; one to three more requests for such a page. |
+| `PAPERLESS_GEMINI_OCR_ESCALATION_MODEL` | – | A second model that reads hard pages once more, for example `gemini-4-hydrogen`. Empty: off. See below. |
+| `PAPERLESS_GEMINI_OCR_ESCALATION_SCRIPTS` | `any` | Scripts of handwriting that send a page to the second model, separated by commas, for example `hebrew` or `hebrew, arabic`. `any`: every handwritten page. |
+| `PAPERLESS_GEMINI_OCR_ESCALATE_FAILED` | `true` | Give pages the first model could not read to the second model before Tesseract takes over, and have it read pages again that the first model marked as illegible as a whole. |
+| `PAPERLESS_GEMINI_OCR_ESCALATION_THINKING` | – | Thinking setting for the second model, as for `THINKING`. Empty: the same as `THINKING`. `gemini-4-hydrogen` refuses numbers and `minimal` (HTTP 400); `low` is its lowest level. |
 | `PAPERLESS_GEMINI_OCR_FAILURE_TAG` | `ocr-review` | Tag for documents with failed pages; empty disables it. |
 | `PAPERLESS_GEMINI_OCR_FAILURE_NOTE` | `true` | Add a note naming the failed pages. |
 | `PAPERLESS_GEMINI_OCR_PROMPT_FILE` | – | Path to your own prompt. |
@@ -155,12 +162,110 @@ of the page, not on its content: a refused PDF page is sent again as a
 picture, and a refused page is looked at the other ways round. If it still
 is not read the right way up, Tesseract reads it and the document is tagged.
 
+### A second model for hard pages
+
+With `PAPERLESS_GEMINI_OCR_ESCALATION_MODEL` set, the first model adds one
+line to its answer: the scripts of the handwriting on the page, in English
+(`HANDWRITING: Hebrew`, or `none`; a signature or initials alone count as
+none). Pages with handwriting in one of `ESCALATION_SCRIPTS` are then read
+once more by the second model. Without a second model the request and the
+handling of the answer stay exactly as before.
+
+The model's own report decides, not the share of Hebrew letters in its text:
+in the measurement below, printed Hebrew pages had 75 to 99 percent Hebrew
+letters and no handwriting, and the model reported `none` for all six.
+
+The second model gets the same page as the first (as a picture if the PDF
+page was refused), turned the way the first reading confirmed as upright,
+with the same prompt and the same checks for rotated pages. Its text
+replaces the first one if it holds text, not just notes, and the second
+model did not read the page turned where the first read it upright.
+Otherwise, and if it fails or runs out of time, the first reading stays: a
+second reading can only make a page better.
+
+Notes are what the models write in square brackets about the page: labels
+and remarks without digits (`[unleserlich]`, `[Stempel]`,
+`[am linken Rand:]`), boxes (`[ ]`, `[X]`), column labels (`[Spalte 2]`)
+and remarks on what could not be read (`[2 Wörter unleserlich]`). In doubt
+a bracket counts as a note: that only ever sends a page the safe way, while
+a note taken for text would skip local OCR and the review tag.
+
+With `ESCALATE_FAILED` (on by default), a page the first model could not
+read goes to the second model before Tesseract takes over: a page refused
+after the workarounds above, a failed request, and a page the first model
+called empty although it has text (its own text layer, or what the quick
+Tesseract look finds). Only if the second model fails as well, or reads
+nothing but notes, does the page count as failed; the document's note then
+names both reasons. If the second model calls the page empty, the check
+for empty pages has the last word, as it has for the first model.
+
+A page the first model marks as illegible as a whole, with nothing but
+notes such as `[Seite nicht zuverlässig lesbar]`, is read once more as
+well. That check does not see such a page, as its text is not empty. The
+second model's text is taken if it holds text; if not, the page keeps the
+first reading, as it would have without a second model. In the measurement
+below this happened on 2 of 40 pages, and the second model could not read
+either of them.
+
+The second model starts once the first has been through every page of the
+document, so a slow or unavailable second model can cost a page its second
+reading, never its first. Everything stays within the document's time
+limit, which is not extended. The log line of every document then also
+says how many pages the second model read again, how many it got after a
+failure of the first, how long that took, how many of its readings were
+taken, and its requests and tokens, for example:
+
+```
+Gemini OCR: 2 page(s), 2 read by gemini-3.8-flash in 21.4 s (2 request(s), 3610 input / 980 output tokens), gemini-4-hydrogen: 1 read again, 0 after a failure in 9.8 s (1 taken, 1 request(s), 1906 input / 1311 output tokens), 0 with embedded text, 0 failed; import parsing took 22.0 s
+```
+
+Requests count whether or not they brought a reading, each once, so a page
+both models failed on shows up in both counts. The token counts can miss
+some answers that were thrown away on the way, such as one cut off and
+asked for again; those show only in the requests.
+
+The debug log has a line per page sent to the second model, with the
+reason (`handwriting: hebrew` from the settings, `illegible` or `failed`;
+never the model's own words) and what came of it.
+
 ## Speed and cost
 
 Measured on a small VPS with `gemini-3.8-flash`: a single scanned page takes
 3 to 6 seconds, and the pages of a document are read side by side, so a
 six-page scan took 11 seconds. A page used about 1,650 input tokens and 200
 to 1,100 output tokens, depending on how much text is on it.
+
+### The second model, measured
+
+On 2 December 2026, 41 scanned pages from 16 of our own documents (Israeli
+receipts, forms and letters with Hebrew handwriting; printed Hebrew and
+German handwriting as controls) were read by `gemini-3.8-flash` the way the
+plugin does it, and then by `gemini-4-hydrogen`:
+
+- Flash answered with the handwriting line on all 40 pages it read and
+  reported Hebrew handwriting on 14. None of the six printed Hebrew pages
+  was flagged; German handwriting came back as `Latin`.
+- Cost per page at list prices: Flash 0.37 US cents on average, Hydrogen
+  1.53. On the 14 flagged pages Flash 0.40 and Hydrogen 1.72, so a flagged
+  page costs about 2.1 cents instead of 0.4. Hydrogen thinks even at `low`
+  (median 855 thinking tokens per page, Flash none), which is most of the
+  difference. Flash's price is introductory until 31 December 2026 and
+  doubles after that; Hydrogen's stays.
+- Hydrogen mostly took 4 to 20 seconds per page, Flash 3 to 27.
+- Checked against the page image on three flagged pages, Hydrogen got
+  numbers and content right where Flash did not: a plumber's invoice Flash
+  turned into nonsense, class and date on a 1962 certificate, a licence
+  plate number Flash dropped a digit of. Where a handwritten name was hard
+  to read, Flash wrote a plausible but wrong name all three times, Hydrogen
+  marked it as illegible.
+- A German handwritten page Flash refused three times (`SAFETY`) was read by
+  Hydrogen (3 cents, 47 seconds).
+
+Google's Flex tier (half the price, a target latency of 1 to 15 minutes, 503
+or 429 when capacity is short) does not fit an import that has to finish
+within its time limit. It would only suit a separate job that reads pages
+again later, and would save less than a cent per flagged page; the plugin
+does not use it.
 
 ## Development
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+
 import pikepdf
 import pytest
 from PIL import Image
 
 from paperless_gemini_ocr import parser as plugin
 from paperless_gemini_ocr import state
+from paperless_gemini_ocr.gemini import Escalation
 from paperless_gemini_ocr.gemini import PageResult
 from paperless_gemini_ocr.pipeline import DocumentResult
 
@@ -24,12 +27,18 @@ def configured(monkeypatch, stub_parser):
     return stub_parser
 
 
-def model_answers(monkeypatch, results=None, failures=None):
+def model_answers(monkeypatch, results=None, failures=None, escalations=None, deadline=0.0):
     calls = []
 
     def fake_read_pages(pages, cfg, workdir, client=None):
         calls.append([p.number for p in pages if p.kind == "gemini"])
-        return DocumentResult(results=results or {}, failures=failures or {}, seconds=1.0)
+        return DocumentResult(
+            results=results or {},
+            failures=failures or {},
+            seconds=1.0,
+            escalations=escalations or {},
+            deadline=deadline,
+        )
 
     monkeypatch.setattr(plugin, "read_pages", fake_read_pages)
     return calls
@@ -706,3 +715,111 @@ def test_confirmed_sideways_rotation_is_applied_in_the_default_setting(
     with pikepdf.open(parser.archive_path) as archive:
         assert archive.pages[0].obj["/Rotate"] == 90
         assert "/Rotate" not in archive.pages[1].obj
+
+
+def summary_line(caplog) -> str:
+    return next(r.getMessage() for r in caplog.records if r.getMessage().startswith("Gemini OCR:"))
+
+
+def test_log_line_says_how_many_pages_were_read_again(configured, monkeypatch, pdf_factory, caplog):
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_MODEL", "gemini-4-hydrogen")
+    model_answers(
+        monkeypatch,
+        results={1: PageResult(text="a", rotation=0), 2: PageResult(text="b", rotation=0)},
+        escalations={
+            1: Escalation(
+                model="gemini-4-hydrogen",
+                reason="handwriting: hebrew",
+                used=True,
+                attempts=1,
+                input_tokens=1900,
+                output_tokens=1300,
+            ),
+            2: Escalation(
+                model="gemini-4-hydrogen",
+                reason="handwriting: hebrew",
+                attempts=3,
+                error="HTTP 503 after 3 attempt(s)",
+            ),
+        },
+    )
+    with caplog.at_level(logging.INFO, logger="stub"):
+        consume(pdf_factory(["scan", "scan"]))
+    assert (
+        "gemini-4-hydrogen: 2 read again, 0 after a failure in 0.0 s (1 taken, 4 request(s), "
+        "1900 input / 1300 output tokens)" in summary_line(caplog)
+    )
+
+
+def test_log_line_tells_rescued_pages_from_pages_read_by_the_first_model(
+    configured,
+    monkeypatch,
+    pdf_factory,
+    caplog,
+):
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_MODEL", "gemini-4-hydrogen")
+    model_answers(
+        monkeypatch,
+        results={1: PageResult(text="nur Hydrogen", rotation=0)},
+        escalations={1: Escalation(model="gemini-4-hydrogen", reason="failed", used=True, attempts=1)},
+    )
+    with caplog.at_level(logging.INFO, logger="stub"):
+        consume(pdf_factory(["scan"]))
+    line = summary_line(caplog)
+    assert "1 page(s), 0 read by gemini-3.8-flash" in line
+    assert "gemini-4-hydrogen: 0 read again, 1 after a failure in 0.0 s (1 taken," in line
+
+
+def test_page_found_empty_after_all_is_offered_to_the_second_model(configured, monkeypatch, pdf_factory):
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_MODEL", "gemini-4-hydrogen")
+    probe_sees(monkeypatch, {2: LETTER})
+    model_answers(
+        monkeypatch,
+        results={1: PageResult(text="eins", rotation=0), 2: PageResult(text="", rotation=0)},
+        deadline=4242.0,
+    )
+    offered = []
+
+    def second_model_reads(pages, numbers, outcome, cfg, workdir, deadline, second=None):
+        offered.append((list(numbers), deadline))
+        outcome.results[2] = PageResult(text="zwei, nachgelesen", rotation=0)
+        del outcome.failures[2]
+
+    monkeypatch.setattr(plugin, "rescue_pages", second_model_reads)
+    parser = consume(pdf_factory(["scan", "scan"]))
+    # Within the time limit of the model run, not one of its own.
+    assert offered == [([2], 4242.0)]
+    assert parser.get_text() == "eins\n\nzwei, nachgelesen"
+    assert state.pop_report() is None
+
+
+def test_rescue_found_empty_after_all_is_not_counted_as_taken(configured, monkeypatch, pdf_factory, caplog):
+    monkeypatch.setenv("PAPERLESS_GEMINI_OCR_ESCALATION_MODEL", "gemini-4-hydrogen")
+    probe_sees(monkeypatch, {1: LETTER})
+    model_answers(
+        monkeypatch,
+        results={1: PageResult(text="", rotation=0, attempts=3)},
+        escalations={1: Escalation(model="gemini-4-hydrogen", reason="failed", used=True, attempts=1)},
+    )
+    with caplog.at_level(logging.INFO, logger="stub"):
+        consume(pdf_factory(["scan"]))
+    line = summary_line(caplog)
+    assert "1 page(s), 0 read by gemini-3.8-flash" in line
+    assert "gemini-4-hydrogen: 0 read again, 1 after a failure in 0.0 s (0 taken, 1 request(s)" in line
+
+
+def test_log_line_without_a_second_model_stays_as_it_was(configured, monkeypatch, pdf_factory, caplog):
+    model_answers(monkeypatch, results={1: PageResult(text="a", rotation=0)})
+    with caplog.at_level(logging.INFO, logger="stub"):
+        consume(pdf_factory(["scan"]))
+    line = summary_line(caplog)
+    assert "read again" not in line
+    assert "output tokens), 0 with embedded text, 0 failed" in line
+
+
+def test_reading_found_empty_after_all_still_counts_in_the_log(configured, monkeypatch, pdf_factory, caplog):
+    probe_sees(monkeypatch, {1: LETTER})
+    model_answers(monkeypatch, results={1: PageResult(text="", rotation=0, attempts=1, input_tokens=1700)})
+    with caplog.at_level(logging.INFO, logger="stub"):
+        consume(pdf_factory(["scan"]))
+    assert "0 read by gemini-3.8-flash in 1.0 s (1 request(s), 1700 input" in summary_line(caplog)
