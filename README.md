@@ -128,7 +128,7 @@ All variables are optional except the API key.
 | `PAPERLESS_GEMINI_OCR_REREAD_ROTATED` | `true` | Read a page reported as rotated again, turned upright; one to three more requests for such a page. |
 | `PAPERLESS_GEMINI_OCR_ESCALATION_MODEL` | – | A second model that reads hard pages once more, for example `gemini-4-hydrogen`. Empty: off. See below. |
 | `PAPERLESS_GEMINI_OCR_ESCALATION_SCRIPTS` | `any` | Scripts of handwriting that send a page to the second model, separated by commas, for example `hebrew` or `hebrew, arabic`. `any`: every handwritten page. |
-| `PAPERLESS_GEMINI_OCR_ESCALATE_FAILED` | `true` | Give pages the first model could not read to the second model before Tesseract takes over, and have it read pages again that the first model marked as illegible as a whole. |
+| `PAPERLESS_GEMINI_OCR_ESCALATE_FAILED` | `true` | Give pages the first model could not read to the second model before Tesseract takes over. |
 | `PAPERLESS_GEMINI_OCR_ESCALATION_THINKING` | – | Thinking setting for the second model, as for `THINKING`. Empty: the same as `THINKING`. `gemini-4-hydrogen` refuses numbers and `minimal` (HTTP 400); `low` is its lowest level. |
 | `PAPERLESS_GEMINI_OCR_FAILURE_TAG` | `ocr-review` | Tag for documents with failed pages; empty disables it. |
 | `PAPERLESS_GEMINI_OCR_FAILURE_NOTE` | `true` | Add a note naming the failed pages. |
@@ -177,41 +177,27 @@ letters and no handwriting, and the model reported `none` for all six.
 
 The second model gets the same page as the first (as a picture if the PDF
 page was refused), turned the way the first reading confirmed as upright,
-with the same prompt and the same checks for rotated pages. Its text
-replaces the first one if it holds text, not just notes, and the second
-model did not read the page turned while the first read it upright; that
-last rule does not hold for a first reading that is empty or only says the
-page could not be read.
-Otherwise, and if it fails or runs out of time, the first reading stays: a
-second reading can only make a page better.
+with the same prompt and the same checks for rotated pages; it is not asked
+about handwriting itself. Its reading replaces the first one unless it is
+empty, or was not made the right way up while the first one, with text,
+was. A note such as `[illegible]` does replace the first reading: where a
+handwritten name was hard to read in the measurement below, the first model
+wrote a plausible but wrong name and the second marked it as illegible. If
+the second model fails or runs out of time, the first reading stays.
 
-Notes are what the models write in square brackets about the page: labels
-and remarks without digits (`[unleserlich]`, `[Stempel]`,
-`[am linken Rand:]`), boxes (`[ ]`, `[X]`), column labels (`[Spalte 2]`)
-and remarks on what could not be read (`[2 Wörter unleserlich]`). In doubt
-a bracket counts as a note: that only ever sends a page the safe way, while
-a note taken for text would skip local OCR and the review tag.
-
-With `ESCALATE_FAILED` (on by default), a page the first model could not
-read goes to the second model before Tesseract takes over: a page refused
+With `ESCALATE_FAILED` (on by default), a page without text goes to the
+second model before Tesseract takes over: a page the first model refused
 after the workarounds above, a failed request, and a page the first model
 called empty although it has text (its own text layer, or what the quick
-Tesseract look finds). Only if the second model fails as well, or reads
-nothing but notes, does the page count as failed; the document's note then
-names both reasons. If the second model calls the page empty, the check
-for empty pages has the last word, as it has for the first model.
-
-A page the first model marks as illegible as a whole, with nothing but
-notes such as `[Seite nicht zuverlässig lesbar]`, is read once more as
-well. That check does not see such a page, as its text is not empty. The
-second model's text is taken if it holds text; if not, the page keeps the
-first reading, as it would have without a second model. In the measurement
-below this happened on 2 of 40 pages, and the second model could not read
-either of them.
+Tesseract look finds). Such a page counts as read only if the second model
+finds text on it, not just notes in square brackets such as `[illegible]`
+or `[Stempel]`. Otherwise it fails as it would have without a second model:
+Tesseract reads it, the document is tagged, and its note names both
+reasons.
 
 The second model starts once the first has been through every page of the
-document, so a slow or unavailable second model can cost a page its second
-reading, never its first. Everything stays within the document's time
+document and the check for empty pages is done, so a slow or unavailable
+second model can cost a page its second reading, never its first. Everything stays within the document's time
 limit, which is not extended. The log line of every document then also
 says how many pages the second model read again, how many it got after a
 failure of the first, how long that took, how many of its readings were
@@ -227,8 +213,8 @@ some answers that were thrown away on the way, such as one cut off and
 asked for again; those show only in the requests.
 
 The debug log has a line per page sent to the second model, with the
-reason (`handwriting: hebrew` from the settings, `illegible` or `failed`;
-never the model's own words) and what came of it.
+reason (`handwriting: hebrew` from the settings, or `failed`; never the
+model's own words) and what came of it.
 
 ## Speed and cost
 

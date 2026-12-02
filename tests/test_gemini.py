@@ -555,15 +555,15 @@ def text_of_body(body: dict) -> str:
         ("ROTATION: 0\n`HANDWRITING: None.`\nText", (0, (), "Text")),
         ("ROTATION: 0\nHANDWRITING: none (signature only)\nText", (0, (), "Text")),
         ("ROTATION: 0\nHANDWRITING: n/a\nText", (0, (), "Text")),
-        ("ROTATION: 0\nHANDWRITING: Hebrew (cursive) and Latin\nText", (0, ("hebrew cursive", "latin"), "Text")),
+        ("ROTATION: 0\nHANDWRITING: Hebrew (cursive) and Latin\nText", (0, ("hebrew", "and", "latin"), "Text")),
         # Only plain words get through.
         ("ROTATION: 0\nHANDWRITING: *Hebrew*!; עברית; 123\nText", (0, ("hebrew",), "Text")),
         # A stutter before the keyword.
         ("ROTATION: 0\nHANDWR handwriting: none\n- 2 -\nText", (0, (), "- 2 -\nText")),
         # A word before it that is not the keyword's beginning is page text.
         ("ROTATION: 0\nMy handwriting: Practice\nText", (0, None, "My handwriting: Practice\nText")),
-        # Handwriting named in another alphabet is still handwriting.
-        ("ROTATION: 0\nHANDWRITING: עברית\nText", (0, ("other",), "Text")),
+        # The prompt asks for names in English; another alphabet counts as none.
+        ("ROTATION: 0\nHANDWRITING: עברית\nText", (0, (), "Text")),
         ("ROTATION: 0\nHANDWRITING: —\nText", (0, (), "Text")),
         # Not asked for, or the model left it out.
         ("ROTATION: 0\nText", (0, None, "Text")),
@@ -580,23 +580,24 @@ def test_split_header(raw, expected):
     assert split_header(raw) == expected
 
 
-def test_script_names_are_bounded():
-    many = ", ".join(f"script{chr(97 + i)}" for i in range(20))
-    names = script_names(many)
-    assert len(names) == 8
-    assert script_names("x" * 100 + "y") == ("x" * 40,)
-    assert script_names("Hebrew, hebrew, HEBREW") == ("hebrew",)
-    assert script_names("עברית") == ("other",)
-    assert script_names("כתב יד עברי") == ("other",)
+def test_script_names_keep_plain_words():
+    assert script_names("Hebrew, hebrew, HEBREW") == ("hebrew", "hebrew", "hebrew")
+    # Every word stays, so a name of two words is still found: "old hungarian".
+    assert script_names("Old Persian, Old Hungarian") == ("old", "persian", "old", "hungarian")
+    assert script_names("- Hebrew") == ("hebrew",)
+    assert script_names("Paleo-Hebrew") == ("paleo-hebrew",)
+    assert script_names("Ｈｅｂｒｅｗ") == ("hebrew",)
+    assert script_names("Latin (cursive), Hebrew (print (mostly))") == ("latin", "hebrew")
     assert script_names("") == ()
 
 
 def test_script_names_from_odd_lines():
-    assert script_names("- Hebrew") == ("hebrew",)
-    assert script_names("Paleo-Hebrew") == ("paleo-hebrew",)
-    assert script_names("(cursive Hebrew)") == ("cursive hebrew",)
     # Ways of writing none, none of them handwriting.
-    for value in ("-", "--", "---", "—", "N / A", "none/n/a", "no/none", "— / none", "- (signature only)", "Ｎ／Ａ"):
+    for value in (
+        "-", "--", "---", "—", "\u2010 (signature only)", "N / A", "none/n/a", "no/none", "— / none",
+        "- (signature only)", "- (signature (initials) only)", "N / A (signature only)", "Ｎ／Ａ", "Ø",
+        "Not handwritten", "עברית", "(cursive Hebrew)",
+    ):
         assert script_names(value) == (), value
 
 
@@ -659,9 +660,11 @@ def test_second_model_gets_its_own_url_and_thinking():
         thinking="0",
         escalation_thinking="low",
     )
-    client, requests, _ = client_for([(200, answer("ROTATION: 0\nHANDWRITING: none\nok"))], cfg.second_reader())
+    client, requests, _ = client_for([(200, answer("ROTATION: 0\nok"))], cfg.second_reader())
     assert client.transcribe(b"data", "image/jpeg", "prompt").text == "ok"
     assert str(requests[0].url) == "https://gemini.test/v1beta/models/gemini-4-hydrogen:generateContent"
+    # It is not asked about handwriting: that only decides what it reads.
+    assert "HANDWRITING" not in text_of_body(json.loads(requests[0].content))
     assert json.loads(requests[0].content)["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
     # Without its own setting it thinks like the first model.
     assert Config(thinking="medium", escalation_model="m").second_reader().thinking == "medium"

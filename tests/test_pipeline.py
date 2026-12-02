@@ -390,10 +390,10 @@ def test_refused_pdf_page_without_a_picture_is_tried_turned(pdf_factory, workdir
 
     real_load = pipeline_module.load_payload
 
-    def no_picture(page, cfg, workdir, deadline=None):
+    def no_picture(page, cfg, workdir, deadline=None, **kwargs):
         if cfg.page_input == "image":
             raise AnalysisError("page too large to upload")
-        return real_load(page, cfg, workdir, deadline)
+        return real_load(page, cfg, workdir, deadline, **kwargs)
 
     monkeypatch.setattr(pipeline_module, "load_payload", no_picture)
     client = TurningClient(needs=180, refuses=(0,))
@@ -420,16 +420,19 @@ def test_turn_that_cannot_be_made_is_not_counted_as_a_request(tmp_path, workdir,
 
 
 # ---------------------------------------------------------------------------
-# Second model: handwriting read again, failed pages rescued
+# Second model: handwriting read again, pages without text rescued
 # ---------------------------------------------------------------------------
 
 import copy  # noqa: E402
+import logging  # noqa: E402
 from dataclasses import replace  # noqa: E402
 
-from paperless_gemini_ocr.gemini import Escalation  # noqa: E402
+import pytest  # noqa: E402
+
 from paperless_gemini_ocr.pipeline import DocumentResult  # noqa: E402
+from paperless_gemini_ocr.pipeline import Usage  # noqa: E402
+from paperless_gemini_ocr.pipeline import escalate_pages  # noqa: E402
 from paperless_gemini_ocr.pipeline import escalation_reason  # noqa: E402
-from paperless_gemini_ocr.pipeline import rescue_pages  # noqa: E402
 
 HEBREW = Config(api_key="k", escalation_model="gemini-4-hydrogen", escalation_scripts=("hebrew",))
 
@@ -471,28 +474,54 @@ def hydrogen(text="hydrogen", rotation=0):
     return PageResult(text=text, rotation=rotation, input_tokens=20, output_tokens=8, thinking_tokens=100)
 
 
-def test_hebrew_handwriting_is_read_again_by_the_second_model(pdf_factory, workdir):
+def read_both(pages, cfg, workdir, first, second, *, seconds=None):
+    """What the parser does, but for its check of empty pages: the first model, then the second."""
+    started = time.monotonic()
+    outcome = read_pages(pages, cfg, workdir, first)
+    escalate_pages(pages, outcome, cfg, workdir, started + (seconds or cfg.document_timeout), second)
+    return outcome
+
+
+def usage(outcome, which):
+    used = getattr(outcome, which)
+    return (used.attempts, used.input_tokens, used.output_tokens)
+
+
+@pytest.fixture
+def said(caplog):
+    """What the debug line says the second model did with each page sent to it."""
+    caplog.set_level(logging.DEBUG, logger="paperless.parsing.gemini_ocr")
+
+    def lines() -> dict[int, str]:
+        found = {}
+        for record in caplog.records:
+            message = record.getMessage()
+            if message.startswith("Page ") and " sent to gemini-4-hydrogen (" in message:
+                head, _, what = message.rpartition("): ")
+                found[int(head.split()[1])] = f"{head.split(' (', 1)[1]}: {what}"
+        return found
+
+    return lines
+
+
+def test_hebrew_handwriting_is_read_again_by_the_second_model(pdf_factory, workdir, said):
     second = Recorder(hydrogen())
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
     result = outcome.results[1]
     assert result.text == "hydrogen"
     assert second.seen == [(0, "application/pdf")]
-    escalation = outcome.escalations[1]
-    assert (escalation.model, escalation.reason, escalation.used) == ("gemini-4-hydrogen", "handwriting: hebrew", True)
-    assert (escalation.attempts, escalation.input_tokens, escalation.output_tokens) == (1, 20, 108)
-    # The first model's requests and tokens stay apart.
-    assert (outcome.attempts, outcome.input_tokens, outcome.output_tokens) == (1, 10, 5)
-    assert (outcome.escalated_used, outcome.escalated_attempts) == (1, 1)
-    assert (outcome.escalated_input_tokens, outcome.escalated_output_tokens) == (20, 108)
+    # Each model's requests and tokens apart, output and thinking together.
+    assert (usage(outcome, "first"), usage(outcome, "second")) == ((1, 10, 5), (1, 20, 108))
+    assert (outcome.read_again, outcome.rescue_tries, outcome.taken, outcome.rescued) == (1, 0, 1, 0)
     assert result.handwriting == ("hebrew",)
+    assert said() == {1: "handwriting: hebrew: text taken"}
 
 
 def test_handwriting_in_other_scripts_is_not_read_again(pdf_factory, workdir):
     second = Recorder(hydrogen())
     first = FakeClient({"default": flash(handwriting=("latin",))})
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
-    assert second.seen == []
-    assert outcome.escalations == {}
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
+    assert (second.seen, outcome.read_again) == ([], 0)
     assert outcome.results[1].text == "flash"
 
 
@@ -502,88 +531,83 @@ def test_any_script_by_default(pdf_factory, workdir):
     first = FakeClient(
         {1: flash(handwriting=("latin",)), 2: flash(handwriting=()), 3: flash(handwriting=None)},
     )
-    second = Recorder(hydrogen())
-    outcome = read_pages(pages, replace_concurrency(cfg), workdir, first, second)
-    assert sorted(outcome.escalations) == [1]
+    outcome = read_both(pages, replace_concurrency(cfg), workdir, first, Recorder(hydrogen()))
+    assert outcome.read_again == 1
     assert [outcome.results[n].text for n in (1, 2, 3)] == ["hydrogen", "flash", "flash"]
 
 
 def replace_concurrency(cfg: Config) -> Config:
     """One page after the other, so that FakeClient's call numbers are page numbers."""
-    from dataclasses import replace
-
     return replace(cfg, concurrency=1)
 
 
 def test_without_a_second_model_nothing_is_read_again(pdf_factory, workdir):
     second = Recorder(hydrogen())
-    outcome = read_pages(one_scan(pdf_factory, workdir), CFG, workdir, FakeClient({"default": flash()}), second)
-    assert second.seen == []
-    assert outcome.escalations == {}
+    outcome = read_both(one_scan(pdf_factory, workdir), CFG, workdir, FakeClient({"default": flash()}), second)
+    assert (second.seen, outcome.read_again) == ([], 0)
     assert outcome.results[1].text == "flash"
 
 
-def test_failing_second_model_keeps_the_first_reading(pdf_factory, workdir):
+def test_failing_second_model_keeps_the_first_reading(pdf_factory, workdir, said):
     second = Recorder(GeminiError("HTTP 503", retryable=True, attempts=3))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
     assert outcome.failures == {}
     assert outcome.results[1].text == "flash"
-    escalation = outcome.escalations[1]
-    assert (escalation.used, escalation.attempts, escalation.error) == (False, 3, "HTTP 503 after 3 attempt(s)")
+    assert (usage(outcome, "second"), outcome.taken) == ((3, 0, 0), 0)
+    assert said() == {1: "handwriting: hebrew: HTTP 503 after 3 attempt(s)"}
 
 
-def test_unexpected_error_of_the_second_model_keeps_the_first_reading(pdf_factory, workdir):
+def test_unexpected_error_of_the_second_model_keeps_the_first_reading(pdf_factory, workdir, said):
     second = Recorder(RuntimeError("secret detail"))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
     assert outcome.results[1].text == "flash"
-    assert outcome.escalations[1].error == "RuntimeError"
+    assert said() == {1: "handwriting: hebrew: RuntimeError"}
 
 
-def test_empty_second_reading_does_not_replace_text(pdf_factory, workdir):
-    second = Recorder(hydrogen(text=""))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
-    assert outcome.results[1].text == "flash"
-    assert outcome.escalations[1].used is False
+def test_empty_second_reading_does_not_replace_text(pdf_factory, workdir, said):
+    second = Recorder(hydrogen(text=" \n"))
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+    assert (outcome.results[1].text, outcome.taken) == ("flash", 0)
+    assert said() == {1: "handwriting: hebrew: no text"}
 
 
-def test_second_reading_that_never_comes_upright_does_not_replace_an_upright_one(pdf_factory, workdir):
+def test_a_note_from_the_second_model_replaces_a_guess(pdf_factory, workdir):
+    """Where the first model guesses at hard handwriting, the second says it cannot read it."""
+    for answer in ("[page not reliably legible]", "[unleserlich] שלום"):
+        second = Recorder(hydrogen(text=answer))
+        outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+        assert outcome.results[1].text == answer
+
+
+def test_second_reading_that_never_comes_upright_does_not_replace_an_upright_one(pdf_factory, workdir, said):
     """The second model keeps calling the page sideways; the first read it upright."""
     second = Recorder(hydrogen(rotation=90))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
     assert [turn for turn, _ in second.seen] == [0, 90, 180, 270]
     assert outcome.results[1].text == "flash"
-    escalation = outcome.escalations[1]
-    assert (escalation.used, escalation.attempts, escalation.error) == (False, 4, "read the page turned")
+    assert outcome.second.attempts == 4
+    assert said() == {1: "handwriting: hebrew: read the page turned"}
+
+
+def test_a_second_reading_without_rotation_does_not_replace_an_upright_one(pdf_factory, workdir, said):
+    second = Recorder(hydrogen(rotation=None))
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+    assert outcome.results[1].text == "flash"
+    assert said() == {1: "handwriting: hebrew: gave no rotation"}
 
 
 def test_a_first_reading_without_text_takes_the_second_however_it_was_turned(pdf_factory, workdir):
-    for first_text, handwriting in (("[page not reliably legible]", ()), ("", ("hebrew",))):
-        first = FakeClient({"default": flash(text=first_text, handwriting=handwriting)})
+    for first_text in ("", "[page not reliably legible]", "[PAID]"):
+        first = FakeClient({"default": flash(text=first_text)})
         for answer, cfg in (
             (hydrogen("שלום", rotation=None), HEBREW),
             (hydrogen("שלום", rotation=90), replace(HEBREW, reread_rotated=False)),
         ):
-            outcome = read_pages(one_scan(pdf_factory, workdir), cfg, workdir, first, Recorder(answer))
+            outcome = read_both(one_scan(pdf_factory, workdir), cfg, workdir, first, Recorder(answer))
             result = outcome.results[1]
-            assert (result.text, outcome.escalations[1].used) == ("שלום", True)
+            assert (result.text, outcome.taken) == ("שלום", 1)
             # The page stays the way the first reading had it.
             assert result.rotation == 0
-
-
-def test_a_first_reading_of_notes_only_is_still_kept_from_a_turned_one(pdf_factory, workdir):
-    """[PAID] alone is no text to has_text, but it is not nothing either."""
-    first = FakeClient({"default": flash(text="[PAID]")})
-    second = Recorder(hydrogen("PALO", rotation=90))
-    outcome = read_pages(one_scan(pdf_factory, workdir), replace(HEBREW, reread_rotated=False), workdir, first, second)
-    assert outcome.results[1].text == "[PAID]"
-    assert (outcome.escalations[1].used, outcome.escalations[1].error) == (False, "read the page turned")
-
-
-def test_a_second_reading_without_rotation_does_not_replace_an_upright_one(pdf_factory, workdir):
-    second = Recorder(hydrogen(rotation=None))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
-    assert outcome.results[1].text == "flash"
-    assert (outcome.escalations[1].used, outcome.escalations[1].error) == (False, "gave no rotation")
 
 
 class HandwritingTurningClient(TurningClient):
@@ -601,7 +625,7 @@ class HandwritingTurningClient(TurningClient):
 def test_second_model_reads_the_view_the_first_confirmed_as_upright(pdf_factory, workdir):
     first = HandwritingTurningClient(180, "flash")
     second = HandwritingTurningClient(180, "hydrogen")
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
     result = outcome.results[1]
     assert first.seen == [0, 180]
     assert second.seen == [180]
@@ -612,7 +636,7 @@ def test_second_model_reads_the_view_the_first_confirmed_as_upright(pdf_factory,
 def test_second_model_may_turn_the_page_on(pdf_factory, workdir):
     """The first model called the page upright; the second finds it upside down and confirms it."""
     second = HandwritingTurningClient(180, "hydrogen")
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
     result = outcome.results[1]
     assert second.seen == [0, 180]
     assert result.text == "hydrogen read at 180"
@@ -623,7 +647,7 @@ def test_second_reading_without_rereads_is_a_single_request(pdf_factory, workdir
     cfg = Config(api_key="k", escalation_model="gemini-4-hydrogen", reread_rotated=False)
     second = Recorder(hydrogen(rotation=90))
     first = FakeClient({"default": flash(rotation=90, handwriting=("latin",))})
-    outcome = read_pages(one_scan(pdf_factory, workdir), cfg, workdir, first, second)
+    outcome = read_both(one_scan(pdf_factory, workdir), cfg, workdir, first, second)
     assert second.seen == [(0, "application/pdf")]
     # Neither reading was upright, so the stronger one is taken; the rotation stays the first one's.
     assert (outcome.results[1].text, outcome.results[1].rotation) == ("hydrogen", 90)
@@ -638,86 +662,75 @@ class PictureWithHandwriting(PickyClient):
 
 def test_second_model_gets_the_picture_when_the_pdf_page_was_refused(pdf_factory, workdir):
     second = Recorder(hydrogen())
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, PictureWithHandwriting(), second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, PictureWithHandwriting(), second)
+    assert outcome.pictures == {1}
     assert second.seen == [(0, "image/jpeg")]
     assert outcome.results[1].text == "hydrogen"
 
 
-def test_page_the_first_model_failed_on_is_read_by_the_second(pdf_factory, workdir):
+def test_page_the_first_model_failed_on_is_read_by_the_second(pdf_factory, workdir, said):
     first = FakeClient({"default": GeminiError("HTTP 503", retryable=True, attempts=3)})
     second = Recorder(hydrogen(text="rescued"))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
     assert outcome.failures == {}
-    result = outcome.results[1]
-    assert result.text == "rescued"
-    # The first model's failed requests count once, with the document; its
-    # tokens are unknown. The second model's go to the escalation.
-    assert (result.attempts, result.input_tokens, result.output_tokens) == (0, 0, 0)
-    assert (outcome.attempts, outcome.input_tokens, outcome.escalated_attempts) == (3, 0, 1)
-    escalation = outcome.escalations[1]
-    assert (escalation.reason, escalation.used, escalation.input_tokens) == ("failed", True, 20)
+    assert outcome.results[1].text == "rescued"
+    # The first model's failed requests count, its tokens are unknown.
+    assert (usage(outcome, "first"), usage(outcome, "second")) == ((3, 0, 0), (1, 20, 108))
+    assert (outcome.read_again, outcome.rescue_tries, outcome.taken, outcome.rescued) == (0, 1, 1, 1)
+    assert said() == {1: "failed: text taken"}
 
 
 def test_refused_page_is_rescued_through_the_same_ways_round(pdf_factory, workdir):
     """Refused by the first model as PDF and as picture; the second reads the picture."""
     first = PickyClient(refuse_pictures=True)
     second = PickyClient()
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
     assert outcome.results[1].text == "read as a picture"
     assert second.seen == ["application/pdf", "image/jpeg"]
-    assert (outcome.attempts, outcome.escalations[1].attempts) == (5, 2)
+    assert (outcome.first.attempts, outcome.second.attempts) == (5, 2)
 
 
 def test_page_both_models_fail_on_names_both_reasons(pdf_factory, workdir):
     first = FakeClient({"default": GeminiError("HTTP 503", retryable=True, attempts=3)})
     second = Recorder(GeminiError("request blocked (OTHER)", retryable=False, attempts=1, blocked=True))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
     assert outcome.results == {}
     assert outcome.failures == {
         # The second model went the same ways round: PDF page, picture, picture turned.
         1: "HTTP 503 after 3 attempt(s); gemini-4-hydrogen: request blocked (OTHER) after 5 attempt(s)",
     }
-    assert outcome.escalations[1].used is False
-    # The first model's requests count although no model read the page.
-    assert (outcome.attempts, outcome.escalated_attempts) == (3, 5)
+    assert (outcome.first.attempts, outcome.second.attempts, outcome.taken) == (3, 5, 0)
 
 
 def test_empty_answer_on_a_page_with_a_text_layer_goes_to_the_second_model(pdf_factory, workdir):
     text = "Invoice 12345 of 12 November, total 99.50 EUR net, payable within 14 days"
     pages = analyse_pdf(pdf_factory(["scan_text"], text=text), CFG, workdir)
     first = FakeClient({"default": flash(text="", handwriting=())})
-    second = Recorder(hydrogen(text="Invoice 12345"))
-    outcome = read_pages(pages, HEBREW, workdir, first, second)
+    outcome = read_both(pages, HEBREW, workdir, first, Recorder(hydrogen(text="Invoice 12345")))
     assert outcome.results[1].text == "Invoice 12345"
-    assert outcome.escalations[1].reason == "failed"
-    # The first model's answer was billed although not taken: counted once.
-    assert (outcome.attempts, outcome.input_tokens, outcome.output_tokens) == (1, 10, 5)
+    assert outcome.rescued == 1
+    # The first model's answer was billed although not taken.
+    assert usage(outcome, "first") == (1, 10, 5)
 
 
 def test_failed_pages_are_not_rescued_when_switched_off(pdf_factory, workdir):
-    from dataclasses import replace
-
     first = FakeClient({"default": GeminiError("HTTP 503", retryable=True, attempts=3)})
     second = Recorder(hydrogen())
-    outcome = read_pages(one_scan(pdf_factory, workdir), replace(HEBREW, escalate_failed=False), workdir, first, second)
+    outcome = read_both(one_scan(pdf_factory, workdir), replace(HEBREW, escalate_failed=False), workdir, first, second)
     assert second.seen == []
     assert outcome.failures == {1: "HTTP 503 after 3 attempt(s)"}
 
 
 def test_no_rescue_once_the_document_time_is_up(pdf_factory, workdir):
-    import time
-    from dataclasses import replace
-
     class Slow:
         def transcribe(self, data, mime_type, prompt, deadline=None):
             time.sleep(0.8)
             raise GeminiError("HTTP 503", retryable=True, attempts=3)
 
     second = Recorder(hydrogen())
-    cfg = replace(HEBREW, document_timeout=1.7)
-    outcome = read_pages(one_scan(pdf_factory, workdir), cfg, workdir, Slow(), second)
+    outcome = read_both(one_scan(pdf_factory, workdir), replace(HEBREW, document_timeout=1.7), workdir, Slow(), second)
     assert second.seen == []
-    assert sorted(outcome.failures) == [1]
+    assert (sorted(outcome.failures), outcome.rescue_tries) == ([1], 0)
 
 
 def test_setup_failure_of_the_second_model_only_costs_second_readings(pdf_factory, workdir, monkeypatch):
@@ -737,9 +750,11 @@ def test_setup_failure_of_the_second_model_only_costs_second_readings(pdf_factor
             closed.append(True)
 
     monkeypatch.setattr(pipeline, "GeminiClient", Client)
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir)
+    pages = one_scan(pdf_factory, workdir)
+    outcome = read_pages(pages, HEBREW, workdir)
+    escalate_pages(pages, outcome, HEBREW, workdir, time.monotonic() + 60)
     assert outcome.failures == {}
-    assert (outcome.results[1].text, outcome.escalations) == ("flash", {})
+    assert (outcome.results[1].text, outcome.read_again) == ("flash", 0)
     assert closed == [True]
 
 
@@ -751,6 +766,7 @@ def test_both_own_clients_are_closed(pdf_factory, workdir, monkeypatch):
     class Client:
         def __init__(self, cfg):
             self.model = cfg.model
+            self.asks_about_handwriting = bool(cfg.escalation_model)
             self.closed = False
             made.append(self)
 
@@ -761,24 +777,40 @@ def test_both_own_clients_are_closed(pdf_factory, workdir, monkeypatch):
             self.closed = True
 
     monkeypatch.setattr(pipeline, "GeminiClient", Client)
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir)
+    pages = one_scan(pdf_factory, workdir)
+    outcome = read_pages(pages, HEBREW, workdir)
+    escalate_pages(pages, outcome, HEBREW, workdir, time.monotonic() + 60)
     assert outcome.results[1].text == "gemini-4-hydrogen"
-    assert [(c.model, c.closed) for c in made] == [("gemini-3.8-flash", True), ("gemini-4-hydrogen", True)]
+    assert [(c.model, c.closed, c.asks_about_handwriting) for c in made] == [
+        ("gemini-3.8-flash", True, True),
+        ("gemini-4-hydrogen", True, False),
+    ]
 
 
 def test_escalation_reason():
     """The reason goes to the log: it names configured scripts, never the model's words."""
     cfg = HEBREW
-    assert escalation_reason(flash(handwriting=("hebrew cursive", "latin")), cfg) == "handwriting: hebrew"
-    assert escalation_reason(flash(handwriting=("old hebrew signed by jane",)), cfg) == "handwriting: hebrew"
+    assert escalation_reason(flash(handwriting=("hebrew", "latin")), cfg) == "handwriting: hebrew"
+    assert escalation_reason(flash(handwriting=("old", "hebrew", "signed", "by", "jane")), cfg) == "handwriting: hebrew"
+    assert escalation_reason(flash(handwriting=("paleo-hebrew",)), cfg) == "handwriting: hebrew"
     assert escalation_reason(flash(handwriting=("hebrew",)), replace(cfg, escalation_scripts=("heb",))) is None
     assert escalation_reason(flash(handwriting=()), cfg) is None
     assert escalation_reason(flash(handwriting=None), cfg) is None
     anything = replace(cfg, escalation_scripts=("any",))
-    assert escalation_reason(flash(handwriting=("latin signed by jane",)), anything) == "handwriting"
+    assert escalation_reason(flash(handwriting=("latin",)), anything) == "handwriting"
     assert escalation_reason(flash(handwriting=()), anything) is None
-    two = replace(cfg, escalation_scripts=("hebrew", "arabic"))
-    assert escalation_reason(flash(handwriting=("arabic", "hebrew")), two) == "handwriting: hebrew, arabic"
+    two = replace(cfg, escalation_scripts=("hebrew", "old arabic"))
+    assert escalation_reason(flash(handwriting=("old", "arabic", "hebrew")), two) == "handwriting: hebrew, old arabic"
+    hungarian = replace(cfg, escalation_scripts=("old hungarian",))
+    found = flash(handwriting=("old", "persian", "old", "hungarian"))
+    assert escalation_reason(found, hungarian) == "handwriting: old hungarian"
+
+
+def test_a_page_found_illegible_is_not_read_again_for_that_alone(pdf_factory, workdir):
+    second = Recorder(hydrogen())
+    first = FakeClient({"default": flash(text="[page not reliably legible]", handwriting=())})
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
+    assert (second.seen, outcome.results[1].text) == ([], "[page not reliably legible]")
 
 
 def test_second_readings_wait_until_every_page_is_read(pdf_factory, workdir):
@@ -795,7 +827,7 @@ def test_second_readings_wait_until_every_page_is_read(pdf_factory, workdir):
             return super().transcribe(*args, **kwargs)
 
     pages = analyse_pdf(pdf_factory(["scan", "scan", "scan"]), CFG, workdir)
-    outcome = read_pages(pages, replace_concurrency(HEBREW), workdir, First({"default": flash()}), Second(hydrogen()))
+    outcome = read_both(pages, replace_concurrency(HEBREW), workdir, First({"default": flash()}), Second(hydrogen()))
     assert order == ["first"] * 3 + ["second"] * 3
     assert [outcome.results[n].text for n in (1, 2, 3)] == ["hydrogen"] * 3
 
@@ -808,23 +840,13 @@ def test_a_slow_second_model_never_costs_a_page_its_first_reading(pdf_factory, w
 
     pages = analyse_pdf(pdf_factory(["scan", "scan", "scan"]), CFG, workdir)
     cfg = replace(replace_concurrency(HEBREW), document_timeout=1.7)
-    outcome = read_pages(pages, cfg, workdir, FakeClient({"default": flash()}), Slow(hydrogen()))
+    outcome = read_both(pages, cfg, workdir, FakeClient({"default": flash()}), Slow(hydrogen()))
     assert outcome.failures == {}
-    assert outcome.results[1].text == "hydrogen"
+    assert [outcome.results[n].text for n in (1, 2, 3)] == ["hydrogen", "flash", "flash"]
     # The first model's time and the second model's are kept apart.
-    assert outcome.second_seconds >= 0.8 > outcome.seconds
-    # Pages the second model had no time for keep the first reading.
-    assert all(outcome.results[n].text in ("flash", "hydrogen") for n in (2, 3))
-
-
-def test_a_note_alone_does_not_replace_text(pdf_factory, workdir):
-    second = Recorder(hydrogen(text="[page not reliably legible]"))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
-    assert outcome.results[1].text == "flash"
-    assert outcome.escalations[1].used is False
-    second = Recorder(hydrogen(text="[unleserlich] שלום"))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, FakeClient({"default": flash()}), second)
-    assert outcome.results[1].text == "[unleserlich] שלום"
+    assert outcome.second.seconds >= 0.8 > outcome.first.seconds
+    # Pages the second model had no time for are not counted as sent to it.
+    assert outcome.read_again == 1
 
 
 class HandwritingByTurn(TurningClient):
@@ -843,12 +865,11 @@ class HandwritingByTurn(TurningClient):
 
 def test_the_upright_reading_decides_about_handwriting(pdf_factory, workdir):
     first = HandwritingByTurn(needs=180, upright_says=("hebrew",), sideways_says=())
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen()))
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen()))
     assert outcome.results[1].text == "hydrogen"
     first = HandwritingByTurn(needs=180, upright_says=(), sideways_says=("hebrew",))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen()))
-    assert outcome.escalations == {}
-    assert outcome.results[1].text == "read at 180"
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen()))
+    assert (outcome.read_again, outcome.results[1].text) == (0, "read at 180")
 
 
 EMPTY_AFTER_ALL = "the model found no text on the page, local OCR did"
@@ -857,109 +878,98 @@ EMPTY_AFTER_ALL = "the model found no text on the page, local OCR did"
 def test_page_found_empty_after_all_goes_to_the_second_model(pdf_factory, workdir):
     outcome = DocumentResult(failures={1: EMPTY_AFTER_ALL})
     second = Recorder(hydrogen(text="שלום"))
-    rescue_pages(one_scan(pdf_factory, workdir), [1], outcome, HEBREW, workdir, time.monotonic() + 60, second)
-    assert outcome.failures == {}
-    result = outcome.results[1]
-    assert (result.text, result.attempts, result.input_tokens) == ("שלום", 0, 0)
-    escalation = outcome.escalations[1]
-    assert (escalation.reason, escalation.used, escalation.input_tokens) == ("failed", True, 20)
+    escalate_pages(one_scan(pdf_factory, workdir), outcome, HEBREW, workdir, time.monotonic() + 60, second)
+    assert (outcome.failures, outcome.results[1].text) == ({}, "שלום")
     assert (outcome.rescued, outcome.rescue_tries, outcome.read_again) == (1, 1, 0)
+    assert usage(outcome, "second") == (1, 20, 108)
 
 
-def test_page_found_empty_stays_failed_when_the_second_model_cannot_help(pdf_factory, workdir):
+def test_a_page_without_text_stays_failed_when_the_second_model_cannot_help(pdf_factory, workdir):
+    """Notes alone are no rescue: local OCR and the review tag are worth more."""
     pages = one_scan(pdf_factory, workdir)
     for answer, note in (
-        (hydrogen(text=""), "gemini-4-hydrogen found no text either"),
-        (hydrogen(text="[unleserlich]"), "gemini-4-hydrogen found no text either"),
-        (GeminiError("HTTP 503", retryable=True, attempts=3), "gemini-4-hydrogen: HTTP 503 after 3 attempt(s)"),
+        (hydrogen(text=""), "no text"),
+        (hydrogen(text="[unleserlich]\n[page not reliably legible]"), "no text"),
+        (GeminiError("HTTP 503", retryable=True, attempts=3), "HTTP 503 after 3 attempt(s)"),
     ):
         outcome = DocumentResult(failures={1: EMPTY_AFTER_ALL})
-        rescue_pages(pages, [1], outcome, HEBREW, workdir, time.monotonic() + 60, Recorder(answer))
-        assert outcome.failures == {1: f"{EMPTY_AFTER_ALL}; {note}"}
-        assert outcome.results == {}
-        assert outcome.escalations[1].used is False
+        escalate_pages(pages, outcome, HEBREW, workdir, time.monotonic() + 60, Recorder(answer))
+        assert outcome.failures == {1: f"{EMPTY_AFTER_ALL}; gemini-4-hydrogen: {note}"}
+        assert (outcome.results, outcome.rescue_tries, outcome.taken) == ({}, 1, 0)
 
 
-def test_no_rescue_after_the_model_run_without_second_model_or_time(pdf_factory, workdir):
+def test_no_rescue_without_second_model_or_time(pdf_factory, workdir):
     pages = one_scan(pdf_factory, workdir)
     for cfg, seconds in ((CFG, 60), (replace(HEBREW, escalate_failed=False), 60), (HEBREW, 0.5)):
         outcome = DocumentResult(failures={1: EMPTY_AFTER_ALL})
         second = Recorder(hydrogen())
-        rescue_pages(pages, [1], outcome, cfg, workdir, time.monotonic() + seconds, second)
+        escalate_pages(pages, outcome, cfg, workdir, time.monotonic() + seconds, second)
         assert second.seen == []
-        assert (outcome.failures, outcome.escalations) == ({1: EMPTY_AFTER_ALL}, {})
-
-
-def test_a_rescue_with_notes_only_leaves_the_page_failed(pdf_factory, workdir):
-    first = FakeClient({"default": GeminiError("HTTP 503", retryable=True, attempts=3)})
-    second = Recorder(hydrogen(text="[unleserlich]"))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
-    assert outcome.results == {}
-    assert outcome.failures == {
-        1: "HTTP 503 after 3 attempt(s); gemini-4-hydrogen: only notes, no text after 1 attempt(s)",
-    }
-    escalation = outcome.escalations[1]
-    assert (escalation.used, escalation.error, escalation.input_tokens) == (False, "only notes, no text", 20)
+        assert (outcome.failures, outcome.rescue_tries) == ({1: EMPTY_AFTER_ALL}, 0)
 
 
 def test_pages_without_text_go_to_the_second_model_first(pdf_factory, workdir):
     pages = analyse_pdf(pdf_factory(["scan", "scan"]), CFG, workdir)
     first = FakeClient({1: flash(), 2: GeminiError("HTTP 503", retryable=True, attempts=3)})
     second = Recorder(hydrogen("rescued"), hydrogen("read again"))
-    outcome = read_pages(pages, replace_concurrency(HEBREW), workdir, first, second)
+    outcome = read_both(pages, replace_concurrency(HEBREW), workdir, first, second)
     assert (outcome.results[2].text, outcome.results[1].text) == ("rescued", "read again")
-    # Nothing parked for the second model stays behind.
-    assert list(workdir.glob("gemini-ocr-second-*")) == []
+    # The page copies kept for the second model are gone once it has read them.
+    assert list(workdir.glob("page-*.pdf")) == []
 
 
-def test_a_page_the_second_model_has_read_is_not_sent_again(pdf_factory, workdir):
-    escalated = Escalation(model="gemini-4-hydrogen", reason="handwriting: hebrew", attempts=1)
-    outcome = DocumentResult(failures={1: EMPTY_AFTER_ALL}, escalations={1: escalated})
-    second = Recorder(hydrogen())
-    rescue_pages(one_scan(pdf_factory, workdir), [1], outcome, HEBREW, workdir, time.monotonic() + 60, second)
-    assert second.seen == []
-    assert (outcome.failures, outcome.escalations[1]) == ({1: EMPTY_AFTER_ALL}, escalated)
-
-
-def test_dropped_readings_still_count():
-    outcome = DocumentResult(
-        results={1: PageResult(text="a", rotation=0, attempts=1, input_tokens=10, output_tokens=2)},
-        dropped=[PageResult(text="", rotation=0, attempts=2, input_tokens=7, output_tokens=1, thinking_tokens=3)],
+def test_only_pages_the_second_model_may_need_keep_their_copy(pdf_factory, workdir):
+    pages = analyse_pdf(pdf_factory(["scan", "scan", "scan", "scan"]), CFG, workdir)
+    first = FakeClient(
+        {
+            1: flash(handwriting=()),
+            2: flash(),
+            3: flash(text="", handwriting=()),
+            4: GeminiError("HTTP 503", retryable=True, attempts=3),
+        },
     )
-    assert (outcome.attempts, outcome.input_tokens, outcome.output_tokens) == (3, 17, 6)
+    read_pages(pages, replace_concurrency(HEBREW), workdir, first)
+    # Read and done with, to be read again, found empty, failed.
+    assert sorted(path.name for path in workdir.glob("page-*.pdf")) == [
+        "page-00002.pdf",
+        "page-00003.pdf",
+        "page-00004.pdf",
+    ]
+    # Without a second model none stays.
+    for path in workdir.glob("page-*.pdf"):
+        path.unlink()
+    pages = analyse_pdf(pdf_factory(["scan", "scan"]), CFG, workdir)
+    read_pages(pages, CFG, workdir, FakeClient({1: flash(), 2: GeminiError("HTTP 503", retryable=True)}))
+    assert list(workdir.glob("page-*.pdf")) == []
+
+
+def test_usage_counts_readings_and_failed_requests():
+    used = Usage()
+    used.count(PageResult(text="a", rotation=0, attempts=2, input_tokens=10, output_tokens=2, thinking_tokens=3))
+    used.count(GeminiError("HTTP 503", retryable=True, attempts=3))
+    assert (used.attempts, used.input_tokens, used.output_tokens) == (5, 10, 5)
 
 
 def test_has_text():
     from paperless_gemini_ocr.pipeline import has_text
 
     assert has_text("[handschriftlich] 300 [/handschriftlich]")
-    assert has_text("[A-102]") and has_text("[handschriftlich: 19]") and has_text("שלום")
-    assert not has_text("[unleserlich]")
-    assert not has_text("[page not reliably legible]\n[Stempel]")
+    assert has_text("שלום") and has_text("7") and has_text("Name: ________ Leon")
     assert not has_text("")
-    # Labels the prompts ask for, with digits, and notes they do not name.
-    assert not has_text("[column 1]\n[illegible]\n[Spalte 2]")
-    assert not has_text("[ ] [X] [?] [am linken Rand:] [ריק] [לא קריא] [2 Wörter unleserlich]")
-    # In doubt a note: a page of nothing but bracketed words goes the safe way.
-    assert not has_text("[PAID]")
+    assert not has_text("[unleserlich]\n[page not reliably legible]\n[Stempel] [ ] [X] [Spalte 2]")
+    # In doubt a note: a page of nothing but brackets goes the safe way.
+    assert not has_text("[PAID] [A-102]")
     # Lines to write on are no text either.
     assert not has_text("[illegible]\n________ ___")
-    # Remarks on what could not be read, with a count, in any of the languages.
-    assert not has_text("[2 Wörter nicht zuverlässig lesbar] [3 מילים לא קריאות] [about 4 words illegible]")
-    assert not has_text("[Handschriftlicher Vermerk: 2 Buchstaben unlesbar]")
-    assert not has_text("[3 מילים אינן קריאות] [2 מילים ולא ברורות] [1 מילה שאינה קריאה]")
-    # But not a reading, which is what קריאה alone means, nor a לא inside a word.
-    assert has_text("[קריאת מונה: 12345]") and has_text("[נא למלא קריאת מונה: 12345]")
-    assert has_text("Name: ________ Leon") and has_text("7")
+    # A bracket longer than a note holds text.
+    assert has_text("[" + "a" * 81 + "]")
 
 
-def test_an_empty_first_reading_stays_empty_unless_the_second_reads_text(pdf_factory, workdir):
-    """Notes alone would hide the page from the parser's check of empty pages."""
+def test_an_empty_first_reading_takes_whatever_the_second_reads(pdf_factory, workdir):
     first = FakeClient({"default": flash(text="")})
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen("[illegible]")))
-    assert (outcome.results[1].text, outcome.escalations[1].used) == ("", False)
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen("שלום")))
-    assert (outcome.results[1].text, outcome.escalations[1].used) == ("שלום", True)
+    for answer in ("[illegible]", "שלום"):
+        outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen(answer)))
+        assert (outcome.results[1].text, outcome.taken) == (answer, 1)
 
 
 def test_a_failed_page_does_not_hold_on_to_its_payload():
@@ -967,7 +977,7 @@ def test_a_failed_page_does_not_hold_on_to_its_payload():
     import gc
     import weakref
 
-    from paperless_gemini_ocr.pipeline import _run
+    from paperless_gemini_ocr.pipeline import _in_parallel
 
     class Payload:
         pass
@@ -982,13 +992,12 @@ def test_a_failed_page_does_not_hold_on_to_its_payload():
         refs.append(weakref.ref(payload))
         raise RuntimeError(f"failed with {payload}")
 
-    outcome = DocumentResult(failures={2: "an earlier reason"})
-    _run([1, 2, 3], lambda n: n, work, outcome, replace(CFG, concurrency=1))
+    done = _in_parallel([1, 2, 3], work, replace(CFG, concurrency=1))
     assert alive == [[], [False], [False, False]]
-    assert outcome.failures == {1: "RuntimeError", 2: "an earlier reason", 3: "RuntimeError"}
+    assert [(d.said, d.kind) for d in done] == [(None, "RuntimeError")] * 3
 
 
-def test_a_parked_file_that_will_not_go_does_not_cost_the_readings(pdf_factory, workdir, monkeypatch):
+def test_a_page_copy_that_will_not_go_does_not_cost_the_readings(pdf_factory, workdir, monkeypatch):
     from pathlib import Path
 
     pages = one_scan(pdf_factory, workdir)
@@ -997,76 +1006,8 @@ def test_a_parked_file_that_will_not_go_does_not_cost_the_readings(pdf_factory, 
         raise PermissionError("read-only folder")
 
     monkeypatch.setattr(Path, "unlink", refuse)
-    outcome = read_pages(pages, HEBREW, workdir, FakeClient({"default": flash()}), Recorder(hydrogen()))
+    outcome = read_both(pages, HEBREW, workdir, FakeClient({"default": flash()}), Recorder(hydrogen()))
     assert (outcome.results[1].text, outcome.failures) == ("hydrogen", {})
-
-
-def test_a_dropped_rescue_no_longer_counts_as_taken():
-    escalation = Escalation(model="gemini-4-hydrogen", reason="failed", used=True, attempts=1, input_tokens=20)
-    outcome = DocumentResult(
-        results={1: PageResult(text="", rotation=0, attempts=3)},
-        escalations={1: escalation},
-    )
-    outcome.drop(1, EMPTY_AFTER_ALL)
-    assert (outcome.results, outcome.failures) == ({}, {1: EMPTY_AFTER_ALL})
-    assert (outcome.rescued, outcome.escalated_used, outcome.attempts) == (0, 0, 3)
-    # What it cost stays counted.
-    assert (escalation.error, escalation.attempts, escalation.input_tokens) == (EMPTY_AFTER_ALL, 1, 20)
-
-
-def test_an_empty_rescue_dropped_later_names_both_reasons(pdf_factory, workdir):
-    first = FakeClient({"default": GeminiError("HTTP 503", retryable=True, attempts=3)})
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen(text="")))
-    assert (outcome.results[1].text, outcome.failures) == ("", {})
-    # What the parser's check of empty pages does when local OCR finds text.
-    outcome.drop(1, EMPTY_AFTER_ALL)
-    assert outcome.failures == {1: f"HTTP 503 after 3 attempt(s); gemini-4-hydrogen: {EMPTY_AFTER_ALL}"}
-    assert (outcome.rescued, outcome.escalated_used) == (0, 0)
-
-
-def test_a_failed_reread_shows_in_the_note_when_the_page_fails_after_all(pdf_factory, workdir):
-    first = FakeClient({"default": flash(text="")})
-    for answer, said in (
-        (GeminiError("HTTP 503", retryable=True, attempts=3), "HTTP 503 after 3 attempt(s)"),
-        (hydrogen(text="[unleserlich]"), "no text"),
-    ):
-        outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(answer))
-        assert (outcome.results[1].text, outcome.escalations[1].used) == ("", False)
-        outcome.drop(1, EMPTY_AFTER_ALL)
-        assert outcome.failures == {1: f"{EMPTY_AFTER_ALL}; gemini-4-hydrogen: {said}"}
-
-
-def test_a_page_the_first_model_found_illegible_is_read_again(pdf_factory, workdir):
-    first = FakeClient({"default": flash(text="[page not reliably legible]\n[illegible]", handwriting=())})
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen("שלום")))
-    assert (outcome.results[1].text, outcome.escalations[1].reason) == ("שלום", "illegible")
-    assert (outcome.read_again, outcome.rescue_tries) == (1, 0)
-    # Neither could read it: the first reading stays, as it would have before.
-    second = Recorder(hydrogen("[Seite nicht zuverlässig lesbar]"))
-    outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, second)
-    assert outcome.results[1].text == "[page not reliably legible]\n[illegible]"
-    assert (outcome.escalations[1].used, outcome.failures) == (False, {})
-
-
-def test_illegible_in_other_words_is_read_again_as_well(pdf_factory, workdir):
-    for text in ("[לא קריא]", "[2 Wörter unleserlich]\n[Seite nicht zuverlässig lesbar]"):
-        first = FakeClient({"default": flash(text=text, handwriting=())})
-        outcome = read_pages(one_scan(pdf_factory, workdir), HEBREW, workdir, first, Recorder(hydrogen("שלום")))
-        assert (outcome.results[1].text, outcome.escalations[1].reason) == ("שלום", "illegible")
-
-
-def test_only_pages_found_illegible_are_read_again_for_it(pdf_factory, workdir):
-    for text, cfg in (
-        # Fragments it could read are text.
-        ("[page not reliably legible]\nTotal 12.50", HEBREW),
-        # A note, but nothing said to be illegible.
-        ("[Stempel]", HEBREW),
-        ("[page not reliably legible]", replace(HEBREW, escalate_failed=False)),
-    ):
-        second = Recorder(hydrogen())
-        first = FakeClient({"default": flash(text=text, handwriting=())})
-        outcome = read_pages(one_scan(pdf_factory, workdir), cfg, workdir, first, second)
-        assert (second.seen, outcome.escalations) == ([], {})
 
 
 def test_rescues_whose_turn_comes_too_late_are_not_started(pdf_factory, workdir):
@@ -1078,27 +1019,19 @@ def test_rescues_whose_turn_comes_too_late_are_not_started(pdf_factory, workdir)
     pages = analyse_pdf(pdf_factory(["scan", "scan"]), CFG, workdir)
     outcome = DocumentResult(failures={1: EMPTY_AFTER_ALL, 2: EMPTY_AFTER_ALL})
     second = Slow(hydrogen("שלום"))
-    rescue_pages(pages, [1, 2], outcome, replace(HEBREW, concurrency=1), workdir, time.monotonic() + 1.8, second)
+    escalate_pages(pages, outcome, replace(HEBREW, concurrency=1), workdir, time.monotonic() + 1.8, second)
     assert len(second.seen) == 1
-    assert sorted(outcome.escalations) == [1]
-    assert outcome.failures == {2: EMPTY_AFTER_ALL}
+    assert (outcome.rescue_tries, outcome.failures) == (1, {2: EMPTY_AFTER_ALL})
 
 
 def test_an_empty_answer_turned_down_still_counts_its_tokens(pdf_factory, workdir):
     text = "Invoice 12345 of 12 November, total 99.50 EUR net, payable within 14 days"
     pages = analyse_pdf(pdf_factory(["scan_text"], text=text), CFG, workdir)
     first = FakeClient({"default": flash(text="", handwriting=())})
-    outcome = read_pages(pages, HEBREW, workdir, first, Recorder(hydrogen(text="")))
+    outcome = read_both(pages, HEBREW, workdir, first, Recorder(hydrogen(text="")))
     assert outcome.results == {}
-    assert "gemini-4-hydrogen: the model found no text" in outcome.failures[1]
-    escalation = outcome.escalations[1]
-    assert (escalation.used, escalation.input_tokens, escalation.output_tokens) == (False, 20, 108)
-    assert (outcome.attempts, outcome.input_tokens, outcome.output_tokens) == (1, 10, 5)
+    assert outcome.failures[1].endswith("; gemini-4-hydrogen: no text")
+    assert (usage(outcome, "first"), usage(outcome, "second")) == ((1, 10, 5), (1, 20, 108))
     # Without a second model as well.
     outcome = read_pages(pages, CFG, workdir, first)
-    assert (outcome.results, outcome.attempts, outcome.input_tokens) == ({}, 1, 10)
-    # The same after the parser's check, without the first model's run.
-    outcome = DocumentResult(failures={1: "the model found no text on a page that has some"})
-    rescue_pages(pages, [1], outcome, HEBREW, workdir, time.monotonic() + 60, Recorder(hydrogen(text="")))
-    escalation = outcome.escalations[1]
-    assert (escalation.used, escalation.input_tokens, escalation.output_tokens) == (False, 20, 108)
+    assert (outcome.results, usage(outcome, "first")) == ({}, (1, 10, 5))

@@ -82,11 +82,8 @@ _HANDWRITING_LINE = re.compile(
     rf"^\s*`?\s*(?:(?:{_STUTTER})\s+)?HANDWRITING:\s*(.{{0,200}}?)\s*`?\s*$",
     re.IGNORECASE,
 )
-# What separates the names in a HANDWRITING line.
-_NAME_BREAKS = re.compile(r"[,;/&+]|\band\b", re.IGNORECASE)
-# A name starting with one of these says there is no handwriting.
-_NO_HANDWRITING = frozenset({"none", "no", "nothing", "n/a", "na"})
-_MAX_SCRIPTS = 8
+# A HANDWRITING value starting with one of these words says there is none.
+_NO_HANDWRITING = frozenset({"none", "no", "not", "nothing", "n", "na", "nil"})
 _FENCE = re.compile(r"^```[\w-]*\n(.*)\n```$", re.DOTALL)
 _RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
 _THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
@@ -128,8 +125,6 @@ class GeminiError(Exception):
         self.recitation = recitation
         # The API refused the request itself (promptFeedback.blockReason).
         self.blocked = blocked
-        # An answer that came back but was not taken: it was billed all the same.
-        self.spent: PageResult | None = None
 
 
 @dataclass
@@ -143,33 +138,15 @@ class PageResult:
     input_tokens: int = 0
     output_tokens: int = 0
     thinking_tokens: int = 0
-    # Scripts of the handwriting on the page, lowercase, as the model named
-    # them; () for none, None when the answer did not say (or was not asked).
+    # Words of the HANDWRITING line, the scripts of the handwriting on the
+    # page, lowercase; () for none, None when the answer did not say (or
+    # was not asked).
     handwriting: tuple[str, ...] | None = None
 
     @property
     def upright(self) -> bool:
         """The text was read with the page the right way up."""
         return self.rotation == 0 or self.rotation_confirmed
-
-
-@dataclass
-class Escalation:
-    """What the second model did with a page, for the log."""
-
-    model: str
-    # Why it was asked: "handwriting: hebrew", "illegible", "failed".
-    reason: str
-    # The page's text is the one the second model read.
-    used: bool = False
-    attempts: int = 0
-    seconds: float = 0.0
-    input_tokens: int = 0
-    # Output and thinking together, as both are billed alike.
-    output_tokens: int = 0
-    error: str | None = None
-    # For a rescue: why the page had no text before.
-    first_failure: str | None = None
 
 
 def build_request(
@@ -227,42 +204,22 @@ def split_rotation(text: str) -> tuple[int | None, str]:
     return (degrees if degrees in (0, 90, 180, 270) else None), rest
 
 
-def _plain(text: str, keep: str = "") -> str:
-    """Lowercase words of ASCII letters (and ``keep``); everything else is a blank."""
-    return " ".join(re.sub(rf"[^a-z\s{keep}-]", " ", text.lower()).split())
-
-
 def script_names(value: str) -> tuple[str, ...]:
-    """The scripts named in a HANDWRITING line: lowercase, letters only, () for none.
+    """The words of a HANDWRITING value, lowercase; () when it says there is none.
 
-    "Hebrew (cursive)" becomes "hebrew cursive". Only plain words are kept,
-    so whatever else a model writes there stays out of the log.
+    The prompt asks for script names in English: "Latin, Hebrew" becomes
+    ("latin", "hebrew"). Remarks in parentheses are left out, so
+    "none (signature only)" and "- (initials)" say none, as do "N/A" and a
+    dash. Only ASCII words count; a name in another alphabet is none.
     """
-    # Fullwidth letters and the like as plain ones: `Ｎ／Ａ` is n/a.
-    value = unicodedata.normalize("NFKC", value)
-    # Only dashes outside parentheses mean none: `-`, `—`, `- (signature only)`.
-    outside = re.sub(r"\([^)]*\)", " ", value).strip()
-    if outside and not outside.strip("-–— "):
+    plain = unicodedata.normalize("NFKC", value).lower()
+    # Remarks, inner ones first; an unclosed one runs to the end.
+    while (shorter := re.sub(r"\([^()]*\)", " ", plain)) != plain:
+        plain = shorter
+    words = re.findall(r"[a-z]+(?:-[a-z]+)*", plain.split("(")[0])
+    if not words or words[0] in _NO_HANDWRITING:
         return ()
-    whole = _words(value, "/")
-    if whole and whole[0] in _NO_HANDWRITING:
-        return ()
-    names: list[str] = []
-    for part in _NAME_BREAKS.split(value):
-        name = " ".join(_words(part))[:40]
-        if len(name) < 2 or name.split()[0] in _NO_HANDWRITING or name in names:
-            continue
-        names.append(name)
-    if not names and re.search(r"[^\W\d_a-zA-Z]", value):
-        # Named in another alphabet (`עברית`): still a report of handwriting.
-        # Latin letters left over are only "none" written oddly (`N / A`).
-        return ("other",)
-    return tuple(names[:_MAX_SCRIPTS])
-
-
-def _words(text: str, keep: str = "") -> list[str]:
-    """Plain words without hyphens at their ends: "- Hebrew" is Hebrew, "--" nothing."""
-    return [word for word in (w.strip("-") for w in _plain(text, keep).split()) if word]
+    return tuple(words)
 
 
 def split_header(text: str) -> tuple[int | None, tuple[str, ...] | None, str]:

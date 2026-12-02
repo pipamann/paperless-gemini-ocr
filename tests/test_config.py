@@ -53,7 +53,7 @@ def test_second_model_settings(monkeypatch):
     assert cfg.escalation_scripts == ("hebrew", "old hebrew")
     assert cfg.escalate_failed is False
     second = cfg.second_reader()
-    assert (second.model, second.thinking) == ("gemini-4-hydrogen", "medium")
+    assert (second.model, second.thinking, second.escalation_model) == ("gemini-4-hydrogen", "medium", "")
     assert (cfg.model, cfg.thinking) == ("gemini-3.8-flash", "0")
 
 

@@ -898,18 +898,28 @@ def _discard(path: Path) -> None:
         pass
 
 
+def release_payload(page: Page) -> None:
+    """Delete the copy of a PDF page that ``load_payload`` kept."""
+    if page.source_pdf is not None and page.payload is not None:
+        _discard(page.payload)
+
+
 def load_payload(
     page: Page,
     cfg: Config,
     workdir: Path,
     deadline: float | None = None,
+    *,
+    keep: bool = False,
 ) -> tuple[bytes, str]:
     """Bytes and MIME type to send for a page. Safe to call from worker threads.
 
     ``deadline`` is a ``time.monotonic()`` value; rendering never runs past it.
     The copy or rendering of a PDF page is deleted once it is read, so a long
     document does not sit in the temporary folder a second time while the
-    model works. Image files stay: local OCR may need them for a failed page.
+    model works; ``keep`` leaves the copy for a second model, until
+    ``release_payload``. Image files stay: local OCR may need them for a
+    failed page.
     """
     is_pdf_page = page.source_pdf is not None
     # The copy of a PDF page is gone once it has been read; a second call
@@ -922,7 +932,7 @@ def load_payload(
     )
     if use_file:
         data = page.payload.read_bytes()
-        if is_pdf_page:
+        if is_pdf_page and not keep:
             _discard(page.payload)
         return data, page.mime_type or "application/octet-stream"
     if not is_pdf_page:

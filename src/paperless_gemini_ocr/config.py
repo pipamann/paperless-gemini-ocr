@@ -224,9 +224,13 @@ class Config:
         )
 
     def second_reader(self) -> Config:
-        """The settings for the second model: its name and thinking, all else the same."""
+        """The settings for the second model: its name and thinking, all else the same.
+
+        It is not asked about handwriting: that only decides what it reads.
+        """
         return replace(
             self,
             model=self.escalation_model,
             thinking=self.escalation_thinking or self.thinking,
+            escalation_model="",
         )
