@@ -177,8 +177,8 @@ letters and no handwriting, and the model reported `none` for all six.
 
 The second model gets the same page as the first (as a picture if the PDF
 page was refused), turned the way the first reading confirmed as upright,
-with the same prompt and the same checks for rotated pages; it is not asked
-about handwriting itself. Its reading replaces the first one unless it is
+with the same prompt and the same ways around rotated and refused pages; it
+is not asked about handwriting itself. Its reading replaces the first one unless it is
 empty, or was not made the right way up while the first one, with text,
 was. A note such as `[illegible]` does replace the first reading: where a
 handwritten name was hard to read in the measurement below, the first model
@@ -197,8 +197,8 @@ reasons.
 
 The second model starts once the first has been through every page of the
 document and the check for empty pages is done, so a slow or unavailable
-second model can cost a page its second reading, never its first. Everything stays within the document's time
-limit, which is not extended. The log line of every document then also
+second model can cost a page its second reading, never its first.
+Everything stays within the document's time limit, which is not extended. The log line of every document then also
 says how many pages the second model read again, how many it got after a
 failure of the first, how long that took, how many of its readings were
 taken, and its requests and tokens, for example:

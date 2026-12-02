@@ -633,6 +633,28 @@ def test_second_model_reads_the_view_the_first_confirmed_as_upright(pdf_factory,
     assert (result.rotation, result.rotation_confirmed) == (180, True)
 
 
+def test_second_model_gets_the_picture_when_it_refuses_the_pdf_page(pdf_factory, workdir, monkeypatch):
+    """As the first model would: the picture, turned the way the first reading confirmed."""
+    from paperless_gemini_ocr import pipeline as pipeline_module
+
+    turned = []
+    real_turn = pipeline_module.turn_payload
+
+    def recording_turn(data, mime_type, degrees):
+        turned.append((mime_type, degrees))
+        return real_turn(data, mime_type, degrees)
+
+    monkeypatch.setattr(pipeline_module, "turn_payload", recording_turn)
+    second = PickyClient()
+    outcome = read_both(one_scan(pdf_factory, workdir), HEBREW, workdir, HandwritingTurningClient(180, "flash"), second)
+    result = outcome.results[1]
+    assert second.seen == ["application/pdf", "image/jpeg"]
+    # The first model's own look at the page turned, then both views for the second.
+    assert turned == [("application/pdf", 180), ("application/pdf", 180), ("image/jpeg", 180)]
+    assert (result.text, outcome.taken, outcome.second.attempts) == ("read as a picture", 1, 2)
+    assert (result.rotation, result.rotation_confirmed) == (180, True)
+
+
 def test_second_model_may_turn_the_page_on(pdf_factory, workdir):
     """The first model called the page upright; the second finds it upside down and confirms it."""
     second = HandwritingTurningClient(180, "hydrogen")
@@ -994,7 +1016,7 @@ def test_a_failed_page_does_not_hold_on_to_its_payload():
 
     done = _in_parallel([1, 2, 3], work, replace(CFG, concurrency=1))
     assert alive == [[], [False], [False, False]]
-    assert [(d.said, d.kind) for d in done] == [(None, "RuntimeError")] * 3
+    assert done == ["RuntimeError"] * 3
 
 
 def test_a_page_copy_that_will_not_go_does_not_cost_the_readings(pdf_factory, workdir, monkeypatch):

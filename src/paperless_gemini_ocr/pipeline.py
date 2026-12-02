@@ -221,43 +221,62 @@ def _read_page(
 def _read_with(
     client: GeminiClient,
     page: Page,
-    data: bytes,
-    mime_type: str,
     prompt: str,
     cfg: Config,
     workdir: Path,
     deadline: float,
+    usage: Usage,
+    *,
+    turn: int = 0,
+    keep: bool = False,
 ) -> tuple[PageResult, bool]:
     """One model's reading of a page, refusals worked around where possible.
 
-    Also says whether the reading is of the page's picture, sent because the
-    API refused the PDF page.
+    The page is loaded as ``cfg`` says (``keep`` leaves the copy of a PDF
+    page for a second model) and turned clockwise by ``turn``, a picture made
+    after a refusal as well. Requests and tokens go to ``usage``. Also says
+    whether the reading is of the page's picture, sent because the API
+    refused the PDF page.
     """
-    if not cfg.reread_rotated:
-        return client.transcribe(data, mime_type, prompt, deadline), False
-    if page.source_pdf is None or mime_type != "application/pdf":
-        return _read_page(client, data, mime_type, prompt, deadline), False
+    data, mime_type = load_payload(page, cfg, workdir, deadline, keep=keep)
+    if turn:
+        data, mime_type = turn_payload(data, mime_type, turn)
+    picture = False
     try:
-        return _read_page(client, data, mime_type, prompt, deadline, search_when_refused=False), False
-    except GeminiError as refused:
-        if not refused.blocked:
-            raise
-        # What the API refuses is one particular rendering of the page. Sent
-        # as a picture, the same page often gets through (10 of 18 refused
-        # pages did).
-        try:
-            picture, picture_mime = load_payload(page, replace(cfg, page_input="image"), workdir, deadline)
-            result = _read_page(client, picture, picture_mime, prompt, deadline)
-        except GeminiError as again:
-            again.attempts += refused.attempts
-            raise
-        except Exception as e:
-            # No picture to be had (too large, rendering failed): the PDF
-            # page turned the other ways round is still worth a look.
-            logger.debug("Refused page could not be sent as a picture: %s", type(e).__name__)
-            return _read_page(client, data, mime_type, prompt, deadline, known_refusal=refused), False
-        result.attempts += refused.attempts
-        return result, True
+        if not cfg.reread_rotated:
+            result = client.transcribe(data, mime_type, prompt, deadline)
+        elif page.source_pdf is None or mime_type != "application/pdf":
+            result = _read_page(client, data, mime_type, prompt, deadline)
+        else:
+            try:
+                result = _read_page(client, data, mime_type, prompt, deadline, search_when_refused=False)
+            except GeminiError as refused:
+                if not refused.blocked:
+                    raise
+                # What the API refuses is one particular rendering of the
+                # page. Sent as a picture, the same page often gets through
+                # (10 of 18 refused pages did).
+                try:
+                    view, view_mime = load_payload(page, replace(cfg, page_input="image"), workdir, deadline)
+                    if turn:
+                        view, view_mime = turn_payload(view, view_mime, turn)
+                    result = _read_page(client, view, view_mime, prompt, deadline)
+                except GeminiError as again:
+                    again.attempts += refused.attempts
+                    raise
+                except Exception as e:
+                    # No picture to be had (too large, rendering failed): the
+                    # PDF page turned the other ways round is still worth a look.
+                    logger.debug("Refused page could not be sent as a picture: %s", type(e).__name__)
+                    result = _read_page(client, data, mime_type, prompt, deadline, known_refusal=refused)
+                else:
+                    result.attempts += refused.attempts
+                    picture = True
+    except GeminiError as e:
+        usage.count(e)
+        raise
+    usage.count(result)
+    return result, picture
 
 
 def escalation_reason(result: PageResult, cfg: Config) -> str | None:
@@ -329,13 +348,7 @@ def read_pages(
     def read(page: Page) -> PageResult:
         if deadline - time.monotonic() <= 1:
             raise GeminiError("document time limit reached", retryable=False, attempts=0)
-        data, mime_type = load_payload(page, cfg, workdir, deadline, keep=keep)
-        try:
-            result, picture = _read_with(client, page, data, mime_type, prompt, cfg, workdir, deadline)
-        except GeminiError as e:
-            outcome.first.count(e)
-            raise
-        outcome.first.count(result)
+        result, picture = _read_with(client, page, prompt, cfg, workdir, deadline, outcome.first, keep=keep)
         if not result.text and len(page.embedded_text) >= _TEXT_LAYER_CHARS:
             raise GeminiError(
                 "the model found no text on a page whose own text layer has some",
@@ -351,10 +364,10 @@ def read_pages(
 
     try:
         for page, done in zip(todo, _in_parallel(todo, read, cfg)):
-            if isinstance(done, _Failed):
-                outcome.failures[page.number] = done.said or done.kind
-            else:
+            if isinstance(done, PageResult):
                 outcome.results[page.number] = done
+            else:
+                outcome.failures[page.number] = done
     except Exception as e:
         for page in todo:
             if page.number not in outcome.results:
@@ -411,7 +424,10 @@ def escalate_pages(
             return None
         page = by_number[number]
         if reason == RESCUE:
-            return _rescue(second, page, prompt, cfg, workdir, deadline, outcome.second)
+            # Only text counts, not notes like [illegible] alone: local OCR
+            # and the review tag are worth more than that.
+            result, _ = _read_with(second, page, prompt, cfg, workdir, deadline, outcome.second)
+            return result if has_text(result.text) else "no text"
         first = outcome.results[number]
         picture = number in outcome.pictures
         return _second_reading(second, page, first, picture, prompt, cfg, workdir, deadline, outcome.second)
@@ -441,35 +457,10 @@ def escalate_pages(
             outcome.rescued += reason == RESCUE
             said = "text taken"
         else:
-            said = result if isinstance(result, str) else (result.said or result.kind)
+            said = result
             if reason == RESCUE:
                 outcome.failures[number] = f"{outcome.failures[number]}; {cfg.escalation_model}: {said}"
         logger.debug("Page %d sent to %s (%s): %s", number, cfg.escalation_model, reason, said)
-
-
-def _rescue(
-    second: GeminiClient,
-    page: Page,
-    prompt: str,
-    cfg: Config,
-    workdir: Path,
-    deadline: float,
-    usage: Usage,
-) -> PageResult | str:
-    """A page without text, read by the second model: its reading, or why that is not taken.
-
-    A reading counts only with text, not with notes like ``[illegible]``
-    alone: local OCR and the review tag are worth more than that, as for any
-    page that could not be read.
-    """
-    data, mime_type = load_payload(page, cfg, workdir, deadline)
-    try:
-        result, _ = _read_with(second, page, data, mime_type, prompt, cfg, workdir, deadline)
-    except GeminiError as e:
-        usage.count(e)
-        raise
-    usage.count(result)
-    return result if has_text(result.text) else "no text"
 
 
 def _second_reading(
@@ -486,26 +477,16 @@ def _second_reading(
     """The page read once more by the second model: the new reading, or why the first stays.
 
     The second model sees what the first one read (the PDF page or its
-    picture), turned the way the first reading confirmed as upright. Its
-    reading is taken unless it is empty, or was not made the right way up
-    while the first one, with text, was. A note like ``[illegible]`` does
-    replace the first reading: where the first model guesses a plausible
-    word in hard handwriting, the second says it cannot read it.
+    picture), turned the way the first reading confirmed as upright, and
+    gets the picture if the API refuses the PDF page. Its reading is taken
+    unless it is empty, or was not made the right way up while the first
+    one, with text, was. A note like ``[illegible]`` does replace the first
+    reading: where the first model guesses a plausible word in hard
+    handwriting, the second says it cannot read it.
     """
     view = replace(cfg, page_input="image") if picture else cfg
-    data, mime_type = load_payload(page, view, workdir, deadline)
     turn = first.rotation if first.rotation_confirmed and first.rotation else 0
-    if turn:
-        data, mime_type = turn_payload(data, mime_type, turn)
-    try:
-        if cfg.reread_rotated:
-            again = _read_page(second, data, mime_type, prompt, deadline)
-        else:
-            again = second.transcribe(data, mime_type, prompt, deadline)
-    except GeminiError as e:
-        usage.count(e)
-        raise
-    usage.count(again)
+    again, _ = _read_with(second, page, prompt, view, workdir, deadline, usage, turn=turn)
     if not again.text.strip():
         return "no text"
     if first.upright and not again.upright and has_text(first.text):
@@ -517,16 +498,8 @@ def _second_reading(
     return result
 
 
-@dataclass
-class _Failed:
-    """A page's failure as text; ``said`` is None when only the kind is known."""
-
-    said: str | None
-    kind: str
-
-
 def _in_parallel(items: list, work, cfg: Config) -> list:
-    """``work`` for every item at the same time: what each returned, in order, or its ``_Failed``."""
+    """``work`` for every item at the same time: what each returned, in order, or why it failed, as text."""
 
     def guarded(item):
         # Turned into text right here: a stored exception would keep the
@@ -543,17 +516,17 @@ def _in_parallel(items: list, work, cfg: Config) -> list:
         return list(pool.map(guarded, items))
 
 
-def _failed(e: Exception) -> _Failed:
+def _failed(e: Exception) -> str:
     """What a failed page's note says about ``e``."""
     if isinstance(e, GeminiError):
-        return _Failed(f"{e} after {e.attempts} attempt(s)", type(e).__name__)
+        return f"{e} after {e.attempts} attempt(s)"
     if isinstance(e, AnalysisError):
-        return _Failed(str(e), type(e).__name__)
+        return str(e) or type(e).__name__
     # Rendering, file access, anything unforeseen: the page counts as
     # failed, the document still gets imported. Only the kind of error is
     # kept; the text of a foreign exception goes into the document note
     # otherwise.
-    return _Failed(None, type(e).__name__)
+    return type(e).__name__
 
 
 def assemble(
