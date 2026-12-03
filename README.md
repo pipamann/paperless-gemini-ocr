@@ -255,6 +255,80 @@ within its time limit. It would only suit a separate job that reads pages
 again later, and would save less than a cent per flagged page; the plugin
 does not use it.
 
+### Google Document AI, measured against both
+
+On 3 December 2026 the same 41 pages went to Google Document AI (Enterprise
+Document OCR, processor version `pretrained-ocr-v2.1-2024-08-07`, EU region),
+one single-page PDF per request, as the plugin sends them to Gemini. It is
+the obvious cheaper option: 0.15 US cents per page instead of Flash's 0.37
+(about 0.74 from 2027), and four to five times faster, with a median of 1.8
+seconds per page against 7.5 for Flash and 9.3 for Hydrogen.
+
+Wrong or missing words per 100 words, compared with the majority reading (a
+word counts as right when at least two of the three readings have it):
+
+| Pages | Flash | Hydrogen | Document AI |
+|---|---|---|---|
+| Printed German and English, typewriter included (8) | 0.5 | 0.2 | 3.4 |
+| German handwriting (3) | 17.5 | 10.8 | 89.6 |
+| Printed Hebrew (8) | 3.1 | 1.7 | 9.4 |
+| Hebrew thermal receipts (4) | 7.8 | 5.3 | 31.5 |
+| Hebrew handwriting (14) | 10.5 | 9.1 | 23.3 |
+
+The majority reading favours the two Gemini models where they agree, so the
+examples below were checked against the page image:
+
+- The Hebrew handwriting row flatters Document AI. Most words on those pages
+  are printed form text, which it reads well. Of six handwritten fields on
+  three hard pages that Flash had got wrong, Document AI got all six wrong
+  too; Hydrogen read five right and marked the sixth as illegible.
+- Where Gemini writes `[illegible]`, Document AI writes words that do not
+  exist, and those end up in the search index. In a German letter from 1938
+  the handwritten year became 1978 and "Devisenstelle" became
+  "Dernsenstelle"; another page got Cyrillic letters in the middle of German
+  text. A handwritten line on an invoice came out as a string of digits and
+  Latin letters, a handwritten licence plate number was missing, a date on
+  the 1962 certificate got the wrong month (as with Flash; Hydrogen read it
+  right), and a Japanese character turned up in Hebrew handwriting. A crumpled
+  receipt that both Gemini models marked as unreadable gave 28 made-up
+  words. Blank pages came back blank.
+- On printed Hebrew the errors are mostly single letters (ר read as ו), and
+  official letterheads went missing or came out garbled. Thermal receipts
+  got long digit strings and characters from Cyrillic and Gujarati. Clean
+  printed letters in German and English came out without errors; the errors
+  there sat in signatures, file numbers and accents.
+
+Document AI cannot take over the `HANDWRITING:` line as the switch that
+sends pages to the second model either:
+
+- Its handwriting flag (`styleInfo.handwritten`, an add-on at 6 US dollars
+  per 1,000 pages, which makes 0.75 cents per page in all, twice Flash)
+  marked 0 to 3 Hebrew words per page as handwritten on the 14 Hebrew
+  handwriting pages, and 2 on a printed page with no handwriting at all.
+  German handwriting it found reliably, but that does not need the second
+  model.
+- Its language detection found Hebrew on printed pages but took a
+  handwritten page for English and Japanese.
+- Its confidence scores do not separate the two: 0.75 to 0.94 on Hebrew
+  handwriting pages, 0.91 to 0.99 on printed ones.
+
+Two things it does better. It reports the orientation of every line and
+read rotated print practically word for word the same at 90, 180 and 270
+degrees, without a second request; rotated handwriting varied. And it
+refused nothing in 98 requests: it read the upside-down handwritten page
+that Flash refused three times in 3.2 seconds and recognised it as upside
+down, though 40 percent of its words differ from Hydrogen's reading.
+
+Prices as listed on 3 December 2026: 1.50 US dollars per 1,000 pages, the
+first 1,000 pages a month free, 0.60 above 5 million pages; add-ons 6
+dollars per 1,000 pages; failed requests are not charged. The test cost
+about 25 US cents. Flash and Hydrogen ran with eight requests in parallel,
+Document AI with one request at a time, all from the same computer.
+
+The plugin therefore stays with Gemini. Speed and price make Document AI a
+fit for large volumes of clean print; on handwriting and on Hebrew it falls
+short.
+
 ## Development
 
 ```bash
